@@ -8,7 +8,7 @@ ADM combines staff tools, moderation, inventory inspection, reports, combat-logo
 
 - Paper **1.21.4 through 1.21.x**, Java 21. No NMS or vanilla player-file editing.
 - Spigot and Folia are unsupported. A Java-only legacy entry point reports the requirement on Spigot; the Paper entry point refuses Folia/unsupported Minecraft versions before creating services. The descriptor's Folia flag only permits that refusal to execute; it does **not** mean Folia support.
-- Internet access to Maven Central on first library resolution. A Java Paper `PluginLoader` uses `MavenLibraryResolver` for Kotlin stdlib 2.0.21, H2 2.3.232 and MySQL Connector/J 9.2.0. Ordinary Gradle `implementation` dependencies are not assumed to be bundled into the JAR. Nothing is shaded or relocated. `manifest.kod` also declares these runtime libraries for Kodari packaging; the Paper loader makes runtime resolution explicit.
+- Internet access to Maven Central on first library resolution. A Java Paper `PluginLoader` uses `MavenLibraryResolver` for Kotlin stdlib 2.0.21, H2 2.3.232 and MySQL Connector/J 9.2.0. Ordinary Gradle `implementation` dependencies are not assumed to be bundled into the JAR. Nothing is shaded or relocated.
 - H2 is the default; no database server is necessary. MySQL/MariaDB is optional. Use the `jdbc:mysql:` protocol for either with Connector/J.
 
 ## Quick start
@@ -336,7 +336,7 @@ dependencies:
 
 JUnit sources were added for duration parsing/overflow, escalation thresholds, hierarchy tiers, scopes, vanilla import parsing and literal screen rendering/remaining time. They are **implemented, untested**. The following is a release validation plan, not a report of executed tests:
 
-1. Compile in Kodari's Compile window and run the configured JUnit suite in a test-capable environment. Validate Java/Kotlin/loader dependencies and API signatures before deployment.
+1. Compile the project and run the configured JUnit suite in a test-capable environment. Validate Java/Kotlin/loader dependencies and API signatures before deployment.
 2. Start minimum Paper 1.21.4 and the latest supported 1.21.x, with and without optional plugins; check clean Spigot/Folia/old-version refusal and no leaked workers. Confirm literal 1.0.0-rc1 in descriptor/banner/manifest/`/adm version`.
 3. Migrate old H2/schema-4 and fresh H2/MySQL/MariaDB databases twice; verify schema 8, indexes, generated keys, local recovery isolation, startup JDBC self-check and no credential logging. Try two simultaneous MySQL server starts and interrupted DDL.
 4. Start/reload older customized YAML files; check backups/missing-key reports and preserved values. Invalid YAML/regex/MiniMessage/timezone/date format retains the old snapshot. Check English/Italian fallback and custom message priority.

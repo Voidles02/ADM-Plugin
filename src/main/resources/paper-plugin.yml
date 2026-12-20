@@ -5,7 +5,7 @@ loader: com.tecnor.adm.loader.AdmLibraryLoader
 description: Advanced Admin Management - scoped moderation, inventory snapshots, staff tools and diagnostics
 api-version: '1.21.4'
 authors: [voidles02]
-website: https://kodari.ai
+website: https://github.com/Voidles02
 # Allows the entry-point guard to print a clean refusal on Folia; ADM does not support Folia.
 folia-supported: true
 dependencies:
