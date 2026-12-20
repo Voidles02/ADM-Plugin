@@ -32,7 +32,7 @@ class SettingsSnapshot(
     override fun equals(other: Any?) = other is SettingsSnapshot && modules == other.modules &&
         commands == other.commands && loginFallback == other.loginFallback && values == other.values && messages == other.messages
     override fun hashCode() = java.util.Objects.hash(modules, commands, loginFallback, values, messages)
-    override fun toString() = "SettingsSnapshot[modules=$modules, commands=$commands, loginFallback=$loginFallback, values=$values, messages=$messages]"
+    override fun toString() = "SettingsSnapshot[modules=$modules, commands=$commands, loginFallback=$loginFallback, values=redacted]"
 
     class CommandSettings(private val name: String, aliases: List<String>) {
         private val aliases = java.util.List.copyOf(aliases)

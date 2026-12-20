@@ -12,7 +12,9 @@ class DatabaseAuditSink(storage: Storage, private val settings: ConfigService,
                         private val file: FileAuditSink, private val plugin: JavaPlugin) : AuditSink {
     private val storage = com.tecnor.adm.api.ScopedStorage(storage, "audit")
     private val fallbackWarningLogged = AtomicBoolean(false)
+    var observer: ((AuditEvent) -> Unit)? = null
     override fun record(event: AuditEvent) {
+        runCatching { observer?.invoke(event) }
         val config = settings.current()
         if (config.value("audit.enabled") == false) return
         file.configure(config)

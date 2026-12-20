@@ -1,0 +1,10 @@
+config-version: 1
+command:
+  no-permission: '<prefix><red>Non hai il permesso di farlo.</red>'
+  player-only: '<prefix><red>Questo comando richiede un giocatore.</red>'
+  cooldown: '<prefix><yellow>Attendi <seconds> secondi prima di riprovare.</yellow>'
+  usage: '<prefix><yellow>Uso: <usage></yellow>'
+filter:
+  blocked: '<prefix><red>Il tuo messaggio è stato bloccato dal filtro della chat.</red>'
+appeals:
+  not-muted: '<prefix><yellow>Non hai un silenziamento attivo da contestare.</yellow>'

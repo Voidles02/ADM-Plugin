@@ -28,7 +28,11 @@ abstract class ServiceSupport(
 
     protected fun usage(syntax: String) = ActionResult.failure("command.usage", mapOf("usage" to syntax))
     protected fun words(text: String) = if (text.isBlank()) emptyList() else text.trim().split(Regex("\\s+"))
-    protected fun names() = Bukkit.getOnlinePlayers().map { it.name }
+    protected fun names(): List<String> {
+        val online = Bukkit.getOnlinePlayers().map { it.name }
+        val enabled = (plugin as? com.tecnor.adm.ADMPlugin)?.settings()?.current()?.value("tab-complete.offline-names") == true
+        return if (enabled) (online + com.tecnor.adm.core.OfflineNames.names).distinct().take(50) else online
+    }
     override fun enable() = Unit
     override fun onReload(snapshot: SettingsSnapshot) = Unit
 }

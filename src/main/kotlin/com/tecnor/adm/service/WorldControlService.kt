@@ -25,7 +25,7 @@ class WorldControlService(
     override val commands = listOf(CommandSpec("day", listOf("dat")), CommandSpec("noon"), CommandSpec("night"))
 
     override fun suggestions(command: String, completed: List<String>) =
-        if (completed.size == 1) Bukkit.getWorlds().map(World::getName) else emptyList()
+        if (completed.isEmpty()) Bukkit.getWorlds().map(World::getName) else emptyList()
 
     override fun execute(actor: CommandActor, command: String, arguments: String): ActionResult {
         check(actor, command, "adm.admin.worldcontrol")?.let { return it }
@@ -70,8 +70,11 @@ class WorldControlService(
         messages.send(actor, execute(actor, "weather", args.drop(1).joinToString(" ")))
     }
 
-    private fun isWeatherStop(args: List<String>) = args.size in 2..3 &&
-        args[0].equals("w", ignoreCase = true) && args[1].equals("stop", ignoreCase = true)
+    private fun isWeatherStop(args: List<String>): Boolean {
+        val disabled = (plugin as? com.tecnor.adm.ADMPlugin)?.settings()?.startup()?.value("commands.disabled") as? List<*> ?: emptyList<String>()
+        return "w" !in disabled && "weather" !in disabled && args.size in 2..3 &&
+            args[0].equals("w", ignoreCase = true) && args[1].equals("stop", ignoreCase = true)
+    }
 
     private fun resolveWorld(actor: CommandActor, arguments: List<String>): World? {
         if (arguments.size > 1) return null

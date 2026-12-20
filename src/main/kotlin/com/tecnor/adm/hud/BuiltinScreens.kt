@@ -132,6 +132,10 @@ class SettingsScreen : HudScreen {
         HudButton(10, "sounds", "Sounds: ${if (session.preferences.sounds) "ON" else "OFF"}", Material.NOTE_BLOCK) { m, s, p, _ -> s.preferences.sounds = !s.preferences.sounds; m.savePreferences(s, p); m.refresh(s, p) },
         HudButton(12, "confirmations", "Optional confirmations: ${if (session.preferences.confirmations) "ON" else "OFF"}", Material.LIME_DYE,
             lore = listOf("<gray>Destructive confirmations cannot be disabled</gray>")) { m, s, p, _ -> s.preferences.confirmations = !s.preferences.confirmations; m.savePreferences(s, p); m.refresh(s, p) },
-        HudButton(14, "compact", "Compact: ${if (session.preferences.compact) "ON" else "OFF"}", Material.CHEST) { m, s, p, _ -> s.preferences.compact = !s.preferences.compact; m.savePreferences(s, p); m.refresh(s, p) }
+        HudButton(14, "compact", "Compact: ${if (session.preferences.compact) "ON" else "OFF"}", Material.CHEST) { m, s, p, _ -> s.preferences.compact = !s.preferences.compact; m.savePreferences(s, p); m.refresh(s, p) },
+        HudButton(16, "screens", "Preview punishment screens", Material.PAINTING, "adm.admin.screens") { m, _, p, _ ->
+            val result = m.service("screens")?.execute(com.tecnor.adm.api.CommandActor.from(p), "screen", "preview ban")
+            result?.let { m.messages.send(com.tecnor.adm.api.CommandActor.from(p), it) }
+        }
     )
 }

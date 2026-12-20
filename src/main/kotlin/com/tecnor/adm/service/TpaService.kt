@@ -31,7 +31,8 @@ class TpaService(
     private val settings: ConfigService,
     private val messages: MessageService,
     private val scheduler: SchedulerHelper,
-    private val worldGuard: WorldGuardCompatibility? = null
+    private val worldGuard: WorldGuardCompatibility?,
+    private val io: java.util.concurrent.Executor
 ) : ServiceSupport(plugin, modules, permissions), Listener {
     override val id = "tpa"
     override val commands = listOf(
@@ -50,6 +51,7 @@ class TpaService(
     private var cooldownSeconds = settings.current().integer("tpa.cooldown-seconds", 5)
     private var protectionSeconds = settings.current().integer("tpa.protection-seconds", 15)
     private var active = false
+    private var savingSettings = false
 
     override fun enable() {
         active = true
@@ -75,6 +77,7 @@ class TpaService(
         val target = Bukkit.getPlayerExact(args.single())
             ?: return ActionResult.failure("command.player-not-found", mapOf("target" to args.single()))
         if (target.uniqueId == requester.uniqueId) return ActionResult.failure("tpa.self")
+        if (!requester.canSee(target)) return ActionResult.failure("command.player-not-found", mapOf("target" to args.single()))
         if (requester.uniqueId in pendingTeleports) return ActionResult.failure("teleport.busy")
 
         val now = System.nanoTime()
@@ -115,6 +118,7 @@ class TpaService(
 
         val destination = target.location.clone()
         if (worldGuard?.allowsTeleport(requester, destination) == false) {
+            pendingTeleports.remove(requester.uniqueId)
             messages.send(CommandActor.from(requester), ActionResult.failure("tpa.region-denied"))
             return ActionResult.failure("tpa.region-denied")
         }
@@ -180,20 +184,29 @@ class TpaService(
         if (!shorthandProtection && (args.size != 3 || args[1].lowercase() != "set")) {
             return usage("/tpa cooldown set <time> | /tpa protection <time>")
         }
-        permissions.check(actor, "adm.admin.tpa.configure")?.let { return it }
+        check(actor, "tpa", "adm.admin.tpa.configure")?.let { return it }
+        if (savingSettings) return ActionResult.failure("staff.busy")
         val seconds = parseDuration(args.last()) ?: return ActionResult.failure("tpa.invalid-duration")
         val path = if (args[0].equals("cooldown", true)) "tpa.cooldown-seconds" else "tpa.protection-seconds"
         val file = File(plugin.dataFolder, "config.yml")
-        return try {
-            val yaml = YamlConfiguration.loadConfiguration(file)
-            yaml.set(path, seconds)
-            yaml.save(file)
-            if (path.endsWith("cooldown-seconds")) cooldownSeconds = seconds else protectionSeconds = seconds
-            done(actor, "tpa", "tpa.setting-updated", mapOf("setting" to args[0].lowercase(), "seconds" to seconds.toString()))
-        } catch (failure: Exception) {
-            plugin.logger.warning("Could not save TPA setting '$path': ${failure.message}")
-            ActionResult.failure("tpa.setting-save-failed")
+        savingSettings = true
+        try {
+            io.execute {
+                val saved = runCatching { com.tecnor.adm.settings.ConfigMigration.setValue(file.toPath(), path, seconds) }.isSuccess
+                scheduler.main(Runnable {
+                    savingSettings = false
+                    if (!active) return@Runnable
+                    if (saved) {
+                        if (path.endsWith("cooldown-seconds")) cooldownSeconds = seconds else protectionSeconds = seconds
+                        messages.send(actor, done(actor, "tpa", "tpa.setting-updated", mapOf("setting" to args[0].lowercase(), "seconds" to seconds.toString())))
+                    } else messages.send(actor, ActionResult.failure("tpa.setting-save-failed"))
+                })
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            savingSettings = false
+            return ActionResult.failure("tpa.setting-save-failed")
         }
+        return ActionResult.success("storage.working")
     }
 
     private fun parseDuration(value: String): Int? {

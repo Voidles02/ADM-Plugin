@@ -1,3 +1,15 @@
+config-version: 1
+language: en
+server-id: ''
+storage:
+  type: h2
+  mysql:
+    url: 'jdbc:mysql://localhost:3306/adm?connectTimeout=3000&socketTimeout=5000'
+    username: adm
+    password: ''
+  sync-seconds: 5
+  proxy-messaging: false
+
 modules:
   core: true
   player-tools: true
@@ -15,9 +27,20 @@ modules:
   reports: true
   audit: true
   world-control: true
+  imports: true
+  banlist: true
+  webhooks: false
+  placeholders: true
+  chat-filter: true
+  private-messages: true
+  appeals: true
+  screens: true
+  support: true
+  updates: true
 
 commands:
   name: adm
+  disabled: []
   aliases:
     - advancedadminmanagement
 
@@ -68,6 +91,22 @@ cooldowns:
   noon: 0
   night: 0
   weather: 0
+  anticheat: 1
+  adm-connect: 1
+  import: 5
+  banlist: 1
+  msg: 1
+  r: 1
+  ignore: 1
+  appeal: 60
+  appeals: 1
+  screen: 1
+  doctor: 2
+  support-dump: 10
+  info: 1
+  help: 0
+  staff: 1
+  punishments: 2
 
 slowmode:
   min-seconds: 1
@@ -90,12 +129,20 @@ audit:
 
 vanish:
   on-join: false
+  persist-across-rejoin: false
   on-join-migration-complete: true
   fake-join: true
   fake-quit: true
 
 punishments:
   default-reason: No reason specified
+  broadcasts:
+    enabled: false
+  presets:
+    hacking:
+      action: tempban
+      duration: 7d
+      reason: Cheating is not allowed
   page-size: 10
   escalation:
     - warnings: 3
@@ -120,3 +167,58 @@ spy:
 reports:
   cooldown-seconds: 60
   retention-days: 90
+
+tab-complete:
+  offline-names: false
+
+vault:
+  ranks:
+    moderator: 10
+    admin: 50
+    owner: 100
+
+private-messages:
+  ignore-enabled: true
+
+chat-filter:
+  words: []
+  regex: []
+  action: cancel
+  mute-duration: 5m
+
+webhooks:
+  url: ''
+  events:
+    ban: true
+    ipban: true
+    mute: true
+    warn: true
+    kick: true
+    unban: true
+    unmute: true
+    report: true
+    freeze: false
+    unfreeze: false
+
+updates:
+  enabled: false
+  url: ''
+
+import:
+  litebans:
+    enabled: false
+    url: 'jdbc:mysql://localhost:3306/litebans?connectTimeout=3000&socketTimeout=5000'
+    username: readonly
+    password: ''
+    table: ''
+    kind: BAN
+    columns:
+      uuid: ''
+      name: ''
+      reason: ''
+      staff: ''
+      created: ''
+      expires: ''
+      id: ''
+      active: ''
+      ip: ''

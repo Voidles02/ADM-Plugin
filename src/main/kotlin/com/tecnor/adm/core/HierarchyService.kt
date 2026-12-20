@@ -8,6 +8,13 @@ import java.util.UUID
 
 data class StaffMetadata(val prefix: String, val suffix: String, val weight: Int)
 
+fun tierRank(owner: Boolean, admin: Boolean, moderator: Boolean) = when {
+    owner -> 3
+    admin -> 2
+    moderator -> 1
+    else -> 0
+}
+
 /** Implementations maintain thread-safe plain metadata; lifecycle calls occur on the main thread. */
 interface RankProvider : AutoCloseable {
     fun metadata(id: UUID): StaffMetadata?
@@ -21,12 +28,7 @@ class HierarchyService {
     var provider: RankProvider? = null
 
     fun rank(player: Player): Int = provider?.let { it.metadata(player.uniqueId)?.weight ?: 0 }
-        ?: when {
-            player.hasPermission("adm.tier.owner") -> 3
-            player.hasPermission("adm.tier.admin") -> 2
-            player.hasPermission("adm.tier.mod") -> 1
-            else -> 0
-        }
+        ?: tierRank(player.hasPermission("adm.tier.owner"), player.hasPermission("adm.tier.admin"), player.hasPermission("adm.tier.mod"))
 
     fun check(actor: CommandActor, target: Player): ActionResult? {
         if (actor.isConsole || actor.playerId() == target.uniqueId || actor.hasPermission("adm.bypass.hierarchy")) return null

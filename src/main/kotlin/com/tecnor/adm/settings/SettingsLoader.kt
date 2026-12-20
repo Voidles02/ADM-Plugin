@@ -14,7 +14,7 @@ import java.nio.file.Path
  */
 object SettingsLoader {
     private val moduleIds = listOf("core", "player-tools", "teleport", "tpa", "information", "chat", "combat-log", "anticheat", "inventory", "vanish", "world-control",
-        "punishments", "staff-chat", "staff-tools", "reports", "audit")
+        "punishments", "staff-chat", "staff-tools", "reports", "audit", "imports", "banlist", "webhooks", "placeholders", "chat-filter", "private-messages", "appeals", "screens", "support", "updates")
     private val featureCommandNames = setOf(
         "adm-connect", "anticheat", "announcement", "announce", "annoucement", "broadcast", "clearchat", "mutechat", "slowmode", "sudo",
         "near", "ping", "list", "whois", "seen", "endersee", "enderedit", "invsee", "gamemode", "gm", "gmc", "gms",
@@ -30,6 +30,21 @@ object SettingsLoader {
         val config = read(directory.resolve("config.yml"))
         val messages = read(directory.resolve("messages.yml"))
         val values = LinkedHashMap(immutableSection(config))
+        val screenPath = directory.resolve("screens.yml")
+        if (Files.isRegularFile(screenPath)) {
+            val screens = read(screenPath)
+            val validator = MiniMessage.builder().strict(true).build()
+            com.tecnor.adm.punishment.ScreenRenderer.types.forEach { type ->
+                validator.deserialize(requireNotNull(screens.getString("templates.$type")) { "Missing screen template: $type" })
+            }
+            java.time.format.DateTimeFormatter.ofPattern(screens.getString("date-format", "yyyy-MM-dd HH:mm:ss z")!!)
+            java.time.ZoneId.of(screens.getString("timezone", "UTC"))
+            screens.getString("font")?.takeIf { it.isNotBlank() }?.let { net.kyori.adventure.key.Key.key(it) }
+            for (key in listOf("show-staff-name", "show-punishment-id", "pre-kick.enabled")) require(!screens.contains(key) || screens.get(key) is Boolean) { "screens.$key must be a Boolean" }
+            boundedInteger(screens, "max-reason-length", 200, 1, 2000)
+            boundedInteger(screens, "pre-kick.delay-ticks", 0, 0, 60)
+            values["screens"] = immutableSection(screens)
+        }
         if (Files.isRegularFile(directory.resolve("hud.yml"))) {
             val hud = read(directory.resolve("hud.yml"))
             boundedInteger(hud, "input-timeout-seconds", 60, 5, 600)
@@ -65,6 +80,7 @@ object SettingsLoader {
         }
 
         val modules = moduleIds.associateWith { true }.toMutableMap()
+        modules["webhooks"] = false
         val moduleSection = config.get("modules")
         require(moduleSection == null || moduleSection is ConfigurationSection) { "modules must be a YAML section" }
         if (moduleSection is ConfigurationSection) {
@@ -144,16 +160,23 @@ object SettingsLoader {
                 val duration = rule?.get("duration") as? String
                 require(rule != null && count != null && count.toInt() >= 1 && count.toDouble() == count.toInt().toDouble() &&
                     counts.add(count.toInt()) && rule["action"] in listOf("tempmute", "tempban") &&
-                    duration != null && duration.matches(Regex("[1-9][0-9]{0,8}[mhd]"))) {
+                    duration != null && com.tecnor.adm.punishment.durationMillis(duration) != null) {
                     "Invalid or duplicate warning escalation rule"
                 }
             }
         }
         MiniMessage.builder().strict(true).build().deserialize(string(config, "staffchat.prefix", "<gray>[Staff]</gray> "))
+        config.getStringList("chat-filter.regex").forEach {
+            require(it.length <= 128 && '(' !in it && ')' !in it && Regex("[+*{]").findAll(it).count() <= 1 && !Regex("\\\\[1-9]").containsMatchIn(it)) {
+                "Chat-filter regex must be <=128 characters, without groups/backreferences and with at most one repetition"
+            }
+            Regex(it, RegexOption.IGNORE_CASE)
+        }
 
         val templates = linkedMapOf<String, String>()
         val validator = MiniMessage.builder().strict(true).build()
         for ((key, value) in messages.getValues(true)) {
+            if (key == "config-version") continue
             if (value is ConfigurationSection) continue
             require(value is String) { "messages.yml: $key must be a string" }
             try {
@@ -163,12 +186,25 @@ object SettingsLoader {
             }
             templates[key] = value
         }
+        val english = directory.resolve("lang/en.yml").takeIf { Files.isRegularFile(it) }?.let(::read)
+        val language = config.getString("language", "en")!!
+        require(language in listOf("en", "it")) { "language must be en or it" }
+        val selected = directory.resolve("lang/$language.yml").takeIf { Files.isRegularFile(it) }?.let(::read)
+        val bundled = SettingsLoader::class.java.getResourceAsStream("/messages.yml")?.bufferedReader()?.use { reader -> YamlConfiguration().also { it.load(reader) } }
+        val customKeys = templates.keys.filterTo(HashSet()) { templates[it] != bundled?.getString(it) }
+        listOfNotNull(english, selected).forEach { locale ->
+            locale.getValues(true).forEach { (key, value) ->
+                if (key != "config-version" && value is String && key !in customKeys) {
+                    validator.deserialize(value); templates[key] = value
+                }
+            }
+        }
         return SettingsSnapshot(modules, SettingsSnapshot.CommandSettings(name, aliases), fallback, values, templates)
     }
 
     @JvmStatic
     fun defaults() = SettingsSnapshot(
-        moduleIds.associateWith { true },
+        moduleIds.associateWith { it != "webhooks" },
         SettingsSnapshot.CommandSettings("adm", listOf("advancedadminmanagement")),
         "allow",
         mapOf("modules" to mapOf("core" to true),

@@ -23,6 +23,10 @@ data class StoredPlayer(
 
 interface Storage : AutoCloseable {
     val health: StorageHealth
+    val backend: String get() = "h2"
+    val serverId: String get() = "local"
+    val syncLagMs: Long get() = 0
+    fun localTable(name: String): String = name
     val pendingTasks: Int get() = 0
     fun pendingByModule(): Map<String, Int> = emptyMap()
     fun <T> submit(work: (Connection) -> T): CompletableFuture<T>

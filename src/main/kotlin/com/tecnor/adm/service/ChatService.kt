@@ -94,6 +94,7 @@ class ChatService(
             "mutechat" -> {
                 if (arguments.isNotBlank()) return usage("/mutechat")
                 muted = !muted
+                refreshNotices()
                 announce(if (muted) "chat.muted" else "chat.unmuted", mapOf("actor" to actor.name()))
                 return done(actor, command, "chat.mute-success", mapOf("state" to muted.toString()))
             }

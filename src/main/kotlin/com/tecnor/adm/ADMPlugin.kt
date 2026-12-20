@@ -58,6 +58,7 @@ import java.util.logging.Level
  * @author voidles02
  */
 class ADMPlugin : JavaPlugin() {
+    private var supportedServer = false
     private lateinit var executor: ExecutorService
     private lateinit var settings: ConfigService
     private lateinit var moduleManager: ModuleManager
@@ -68,47 +69,42 @@ class ADMPlugin : JavaPlugin() {
     private lateinit var storage: EmbeddedStorage
     private lateinit var audit: DatabaseAuditSink
     private lateinit var grimCompatibility: GrimCompatibility
+    private var punishmentSync: com.tecnor.adm.punishment.PunishmentSync? = null
 
     override fun onEnable() {
+        val folia = runCatching { Class.forName("io.papermc.paper.threadedregions.RegionizedServer"); true }.getOrDefault(false)
+        val minecraft = server.minecraftVersion
+        if (folia || !minecraft.startsWith("1.21.") || (minecraft.substringAfterLast('.').toIntOrNull() ?: 0) < 4) {
+            logger.severe("ADM requires Paper 1.21.4–1.21.x; Spigot, Folia and other versions are unsupported. Disabling ADM.")
+            server.pluginManager.disablePlugin(this)
+            return
+        }
+        supportedServer = true
         val directory = dataFolder.toPath()
         val initial = try {
-            saveDefaultConfig()
-            val configuration = getConfig()
-            var configChanged = false
-            if (!configuration.contains("vanish.on-join-migration-complete", true)) {
-                configuration.set("vanish.on-join", false)
-                configuration.set("vanish.on-join-migration-complete", true)
-                configChanged = true
-            }
-            if (!configuration.contains("combat-log.enabled", true)) {
-                configuration.set("combat-log.enabled", true)
-                configChanged = true
-            }
-            if (!configuration.contains("combat-log.duration-seconds", true)) {
-                configuration.set("combat-log.duration-seconds", 35)
-                configChanged = true
-            }
-            if (!configuration.contains("combat-log.quit-penalty", true)) {
-                configuration.set("combat-log.quit-penalty", true)
-                configChanged = true
-            }
-            if (configChanged) saveConfig()
-            if (!directory.resolve("messages.yml").toFile().exists()) saveResource("messages.yml", false)
-            if (!directory.resolve("hud.yml").toFile().exists()) saveResource("hud.yml", false)
+            com.tecnor.adm.settings.ConfigMigration.migrateAll(directory, logger)
+            reloadConfig()
             SettingsLoader.load(directory)
         } catch (exception: Exception) {
-            logger.log(Level.SEVERE, "ADM startup settings are invalid; using built-in defaults. Fix the files and use /adm reload.", exception)
+            logger.severe("ADM startup settings are invalid (${exception.javaClass.simpleName}); using built-in defaults. Fix the YAML and use /adm reload. Values are omitted to protect secrets.")
             SettingsLoader.defaults()
         }
 
-        settings = ConfigService(directory, initial)
+        settings = ConfigService(directory, initial, logger)
         moduleManager = ModuleManager(logger)
         val messages = MessageService(settings, logger)
-        executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "ADM-io").apply { isDaemon = true } }
-        adminService = AdminService(this, pluginMeta.version, settings, moduleManager, messages, executor)
+        executor = java.util.concurrent.ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            java.util.concurrent.ArrayBlockingQueue(64), { runnable -> Thread(runnable, "ADM-io").apply { isDaemon = true } },
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy())
+        adminService = AdminService(this, Stage0Identity.VERSION, settings, moduleManager, messages, executor)
         permissions = PermissionService(settings)
         hierarchy = HierarchyService()
         storage = EmbeddedStorage(this)
+        if (initial.value("tab-complete.offline-names") == true) storage.submit { db ->
+            db.prepareStatement("SELECT name FROM players ORDER BY last_login DESC LIMIT 50").use { statement ->
+                statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }
+            }
+        }.thenAccept { com.tecnor.adm.core.OfflineNames.names = it }
         server.servicesManager.register(Storage::class.java, storage, this, ServicePriority.Normal)
         server.pluginManager.registerEvents(LoginRecorder(storage, settings, hierarchy), this)
         adminService.setStorage(storage)
@@ -133,6 +129,8 @@ class ADMPlugin : JavaPlugin() {
         }
         server.pluginManager.registerEvents(quizyCompatibility, this)
         val scheduler = SchedulerHelper(this)
+        if (server.pluginManager.isPluginEnabled("AuthMe")) runCatching { com.tecnor.adm.integration.AuthMeHook(this) }
+            .onFailure { logger.warning("AuthMe integration unavailable; staff auto-recovery is withheld until the AuthMe API is available"); com.tecnor.adm.integration.AuthGate.authenticated = { false } }
         if (server.pluginManager.isPluginEnabled("LuckPerms")) {
             try {
                 val provider = LuckPermsIntegration(this, scheduler)
@@ -150,6 +148,13 @@ class ADMPlugin : JavaPlugin() {
                 logger.log(Level.WARNING, "WorldGuard integration unavailable; relying on Bukkit teleport events.", it)
             }.getOrNull()
         } else null
+        if (hierarchy.provider == null && server.pluginManager.isPluginEnabled("Vault")) runCatching {
+            hierarchy.provider = com.tecnor.adm.integration.VaultRankProvider(this, settings)
+        }.onFailure { logger.warning("Vault fallback unavailable; using ADM tier markers") }
+        if (initial.modules().getOrDefault("vanish", true)) {
+            val overlaps = listOf("SuperVanish", "PremiumVanish", "Essentials").filter(server.pluginManager::isPluginEnabled)
+            if (overlaps.isNotEmpty()) logger.warning("Vanish overlap detected: ${overlaps.joinToString()}. Disable one vanish system to avoid conflicting visibility.")
+        }
         server.pluginManager.registerEvents(CoreListener(this, permissions, hierarchy), this)
         moduleManager.register(CoreModule(this, initial.commands(), moduleManager, adminService, messages))
         val playerTools = PlayerToolsService(this, moduleManager, permissions, hierarchy)
@@ -157,7 +162,7 @@ class ADMPlugin : JavaPlugin() {
         moduleManager.register(FeatureModule(this, moduleManager, messages,
             TeleportService(this, moduleManager, permissions, messages, scheduler, worldGuard)))
         moduleManager.register(FeatureModule(this, moduleManager, messages,
-            TpaService(this, moduleManager, permissions, settings, messages, scheduler, worldGuard)))
+            TpaService(this, moduleManager, permissions, settings, messages, scheduler, worldGuard, executor)))
         val information = InformationService(this, moduleManager, permissions, settings)
         moduleManager.register(FeatureModule(this, moduleManager, messages, information))
         moduleManager.register(FeatureModule(this, moduleManager, messages,
@@ -168,16 +173,37 @@ class ADMPlugin : JavaPlugin() {
         moduleManager.register(FeatureModule(this, moduleManager, messages,
             WorldControlService(this, moduleManager, permissions, messages)))
         enderChestProviders = EnderChestProviderRegistry()
-        val inventories = InventoryToolsService(this, moduleManager, permissions, messages, enderChestProviders, executor)
+        val inventories = InventoryToolsService(this, moduleManager, permissions, messages, enderChestProviders, executor, hierarchy)
         moduleManager.register(FeatureModule(this, moduleManager, messages, inventories))
         val vanish = VanishService(this, moduleManager, permissions, settings, messages)
         moduleManager.register(FeatureModule(this, moduleManager, messages, vanish))
         val punishments = Punishments(storage)
-        if (initial.modules().getOrDefault("punishments", true)) {
-            server.pluginManager.registerEvents(PunishmentEnforcement(punishments, settings, messages), this)
-        }
+        val screens = com.tecnor.adm.service.ScreenService(this, moduleManager, permissions, settings, messages, storage.serverId)
+        moduleManager.register(FeatureModule(this, moduleManager, messages, screens))
         moduleManager.register(FeatureModule(this, moduleManager, messages,
-            PunishmentService(this, moduleManager, permissions, hierarchy, settings, messages, punishments)))
+            com.tecnor.adm.service.ImportService(this, moduleManager, permissions, settings, messages, punishments)))
+        punishmentSync = com.tecnor.adm.punishment.PunishmentSync(this, storage, punishments, messages, screens).also { it.start() }
+        punishments.changeNotifier = { scheduler.main(Runnable { punishmentSync?.signal() }) }
+        if (initial.modules().getOrDefault("punishments", true)) {
+            server.pluginManager.registerEvents(PunishmentEnforcement(punishments, settings, messages, screens), this)
+        }
+        val punishmentService = PunishmentService(this, moduleManager, permissions, hierarchy, settings, messages, punishments)
+        val support = com.tecnor.adm.service.SupportService(this, moduleManager, permissions, settings, storage, messages, executor, punishmentService)
+        moduleManager.register(FeatureModule(this, moduleManager, messages, support))
+        adminService.helpHandler = { support.execute(it, "help", "") }
+        moduleManager.register(FeatureModule(this, moduleManager, messages, com.tecnor.adm.service.UpdateService(this, moduleManager, permissions, settings, messages)))
+        moduleManager.register(FeatureModule(this, moduleManager, messages, punishmentService))
+        val webhooks = com.tecnor.adm.service.WebhookService(this, moduleManager, permissions, settings)
+        audit.observer = webhooks::enqueue
+        moduleManager.register(FeatureModule(this, moduleManager, messages, webhooks))
+        moduleManager.register(FeatureModule(this, moduleManager, messages, com.tecnor.adm.service.BanListService(this, moduleManager, permissions, storage, messages)))
+        moduleManager.register(FeatureModule(this, moduleManager, messages, com.tecnor.adm.service.AppealsService(this, moduleManager, permissions, messages, punishments, punishmentService)))
+        moduleManager.register(FeatureModule(this, moduleManager, messages, com.tecnor.adm.service.PrivateMessageService(this, moduleManager, permissions, settings, messages, punishments)))
+        moduleManager.register(FeatureModule(this, moduleManager, messages, com.tecnor.adm.service.ChatFilterService(this, moduleManager, permissions, settings, messages, hierarchy, punishmentService)))
+        if (server.pluginManager.isPluginEnabled("PlaceholderAPI")) runCatching {
+            moduleManager.register(FeatureModule(this, moduleManager, messages,
+                com.tecnor.adm.integration.CachedPlaceholders(this, moduleManager, permissions, punishments, vanish)))
+        }.onFailure { logger.warning("PlaceholderAPI integration unavailable; ADM will continue without placeholders") }
         moduleManager.register(FeatureModule(this, moduleManager, messages,
             StaffCommunicationsService(this, moduleManager, permissions, settings, messages, hierarchy)))
         moduleManager.register(FeatureModule(this, moduleManager, messages,
@@ -189,6 +215,8 @@ class ADMPlugin : JavaPlugin() {
         val hud = HudManager(this, moduleManager, messages, storage, adminService, enderChestProviders)
         moduleManager.register(FeatureModule(this, moduleManager, messages, hud))
         moduleManager.enableConfigured(initial)
+        hud.registry.register(this, "banlist") { com.tecnor.adm.hud.BanListScreen() }
+        hud.registry.register(this, "appeals") { com.tecnor.adm.hud.AppealsScreen() }
         quizyCompatibility.enable()
         logStartupSummary()
         storage.ready.thenAccept { available -> scheduler.main(Runnable {
@@ -210,7 +238,7 @@ class ADMPlugin : JavaPlugin() {
         val moduleBar = "█".repeat(filled) + "░".repeat(barWidth - filled)
         val version = pluginMeta.version.takeUnless { it.isBlank() || it.contains('$') }
             ?: javaClass.getPackage()?.implementationVersion
-            ?: "unknown"
+            ?: Stage0Identity.VERSION
         val minecraftVersion = server.minecraftVersion
         val players = "${server.onlinePlayers.size}/${server.maxPlayers}"
         val optionalPlugins = listOf(
@@ -226,6 +254,9 @@ class ADMPlugin : JavaPlugin() {
             "  MODULES   [$moduleBar]  $enabled/${statuses.size} enabled",
             "  HEALTH    $failed failed  ·  $disabled disabled",
             "  PLAYERS   $players online",
+            "  STORAGE   ${storage.backend}  ·  ${storage.health.state}  ·  pending ${storage.pendingTasks}",
+            "  ID        ${storage.serverId}  ·  sync lag ${storage.syncLagMs}ms",
+            "  MEMORY    ${(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / 1_048_576} MiB used / ${Runtime.getRuntime().maxMemory() / 1_048_576} MiB max (whole JVM)",
             "  OPTIONAL  ${optionalPlugins.ifEmpty { "No optional integrations detected" }}"
         )
         val contentWidth = maxOf(64, bannerRows.maxOf { it.length })
@@ -245,8 +276,10 @@ class ADMPlugin : JavaPlugin() {
     }
 
     override fun onDisable() {
+        if (!supportedServer) return
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         if (::adminService.isInitialized) adminService.stop()
+        punishmentSync?.close()
         if (::moduleManager.isInitialized) moduleManager.disableAll()
         if (::storage.isInitialized) {
             storage.closeWithin(TimeUnit.NANOSECONDS.toMillis((deadline - System.nanoTime()).coerceAtLeast(0)))
@@ -260,7 +293,9 @@ class ADMPlugin : JavaPlugin() {
         HandlerList.unregisterAll(this)
         server.scheduler.cancelTasks(this)
         if (::hierarchy.isInitialized) hierarchy.provider?.close()
+        com.tecnor.adm.integration.AuthGate.close()
         if (::permissions.isInitialized) permissions.clear()
+        com.tecnor.adm.core.OfflineNames.names = emptyList()
         if (::executor.isInitialized) {
             executor.shutdown()
             try {
@@ -277,5 +312,5 @@ class ADMPlugin : JavaPlugin() {
 
     fun settings() = settings
     fun modules() = moduleManager
-    fun luckPermsHooked() = ::hierarchy.isInitialized && hierarchy.provider != null
+    fun luckPermsHooked() = ::hierarchy.isInitialized && hierarchy.provider?.javaClass?.simpleName == "LuckPermsIntegration"
 }

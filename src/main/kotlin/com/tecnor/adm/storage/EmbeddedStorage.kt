@@ -18,6 +18,17 @@ import java.util.concurrent.TimeUnit
 import java.util.logging.Level
 
 class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
+    override val backend = plugin.config.getString("storage.type", "h2")!!.lowercase()
+    override val serverId = plugin.config.getString("server-id") ?: "local"
+    @Volatile var lastSyncAt = 0L
+    override val syncLagMs get() = if (backend == "mysql") if (lastSyncAt == 0L) -1L else System.currentTimeMillis() - lastSyncAt else 0L
+    override fun localTable(name: String): String {
+        require(name in setOf("frozen", "staff_snapshots", "inventory_snapshots", "inventory_edits"))
+        return if (backend == "mysql") "${name}_${serverId.replace('-', '_')}" else name
+    }
+    private val jdbcUrl = if (backend == "mysql") plugin.config.getString("storage.mysql.url", "jdbc:mysql://localhost:3306/adm?connectTimeout=3000&socketTimeout=5000")!! else ""
+    private val username = plugin.config.getString("storage.mysql.username", "adm")!!
+    private val password = plugin.config.getString("storage.mysql.password", "")!!
     @Volatile override var health = StorageHealth("STARTING")
         private set
     @Volatile private var connectionAvailable = false
@@ -45,23 +56,34 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
             try {
                 val directory = plugin.dataFolder.toPath()
                 Files.createDirectories(directory)
-                Class.forName("org.h2.Driver", true, javaClass.classLoader)
-                val databasePath = directory.resolve("adm").toAbsolutePath().normalize()
-                val database = DriverManager.getConnection(
-                    "jdbc:h2:file:$databasePath;DB_CLOSE_ON_EXIT=FALSE;LOCK_TIMEOUT=3000;CACHE_SIZE=2048;WRITE_DELAY=0"
-                )
-                connection = database
-                migrate(database)
-                database.transaction {
-                    val version = checkNotNull(database.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) })
-                    check(database.update("UPDATE adm_schema SET version=? WHERE version=?", version + 1, version) == 1)
-                    check(database.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) } == version + 1)
-                    check(database.update("UPDATE adm_schema SET version=? WHERE version=?", version, version + 1) == 1)
-                    check(database.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) } == version)
+                require(backend in setOf("h2", "mysql")) { "storage.type must be h2 or mysql" }
+                require(serverId.matches(Regex("[a-zA-Z0-9_-]{1,36}"))) { "server-id must have 1-36 letters, numbers, hyphens or underscores" }
+                val driver = if (backend == "mysql") "com.mysql.cj.jdbc.Driver" else "org.h2.Driver"
+                try {
+                    Class.forName(driver, true, javaClass.classLoader)
+                } catch (missing: ClassNotFoundException) {
+                    plugin.logger.severe("ADM cannot start storage: $driver is missing. Check the Paper library loader and Maven Central connectivity.")
+                    throw missing
                 }
-                val h2Version = checkNotNull(database.queryFirst("SELECT H2VERSION()") { it.getString(1) })
+                val databasePath = directory.resolve("adm").toAbsolutePath().normalize()
+                val database = if (backend == "mysql") DriverManager.getConnection(jdbcUrl, username, password) else DriverManager.getConnection(
+                    "jdbc:h2:file:$databasePath;DB_CLOSE_ON_EXIT=FALSE;LOCK_TIMEOUT=3000;CACHE_SIZE=2048;WRITE_DELAY=0")
+                connection = database
+                if (backend == "mysql") {
+                    check(database.queryFirst("SELECT GET_LOCK('adm_schema_migration',3)") { it.getInt(1) } == 1) { "Another ADM migration is running; retry startup" }
+                    try { migrateMysql(database); migrateShared(database) }
+                    finally { database.queryFirst("SELECT RELEASE_LOCK('adm_schema_migration')") { it.getInt(1) } }
+                } else { migrate(database); migrateShared(database) }
+                database.update("CREATE TEMPORARY TABLE adm_startup_probe(probe_value INTEGER NOT NULL)")
+                database.transaction {
+                    database.update("INSERT INTO adm_startup_probe(probe_value) VALUES(1)")
+                    check(database.update("UPDATE adm_startup_probe SET probe_value=2 WHERE probe_value=1") == 1)
+                    check(database.queryFirst("SELECT probe_value FROM adm_startup_probe") { it.getInt(1) } == 2)
+                    database.update("DELETE FROM adm_startup_probe")
+                }
+                database.update("DROP TABLE adm_startup_probe")
                 connectionAvailable = true
-                plugin.logger.info("H2 $h2Version connected at ${databasePath}.mv.db; migrations and read/write self-check passed")
+                plugin.logger.info("ADM $backend connected; server-id=$serverId; migrations and JDBC read/write self-check passed")
                 success(start)
                 ready.complete(true)
             } catch (failure: Throwable) {
@@ -81,7 +103,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
         val storedVersion = db.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) }
         if (storedVersion == null) db.update("INSERT INTO adm_schema(version) VALUES(0)")
         var version = storedVersion ?: 0
-        require(version <= 4) { "Database schema $version is newer than this ADM version" }
+        require(version <= 8) { "Database schema $version is newer than this ADM version" }
         if (version < 1) db.transaction {
             db.update("CREATE TABLE IF NOT EXISTS players(uuid VARCHAR(36) PRIMARY KEY, name VARCHAR(16) NOT NULL, ip VARCHAR(45) NOT NULL, first_login BIGINT NOT NULL, last_login BIGINT NOT NULL, player_rank INTEGER NOT NULL DEFAULT 0, immune BOOLEAN NOT NULL DEFAULT FALSE)")
             db.update("CREATE TABLE IF NOT EXISTS names(name VARCHAR_IGNORECASE(16) NOT NULL, uuid VARCHAR(36) NOT NULL REFERENCES players(uuid), first_seen BIGINT NOT NULL, last_seen BIGINT NOT NULL, PRIMARY KEY(name,uuid))")
@@ -114,6 +136,72 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
             db.update("CREATE TABLE IF NOT EXISTS hud_preferences(uuid VARCHAR(36) PRIMARY KEY,sounds BOOLEAN NOT NULL DEFAULT TRUE,confirmations BOOLEAN NOT NULL DEFAULT TRUE,compact BOOLEAN NOT NULL DEFAULT FALSE)")
             db.update("UPDATE adm_schema SET version=4")
         }
+    }
+
+    private fun migrateMysql(db: Connection) {
+        db.update("CREATE TABLE IF NOT EXISTS adm_schema(version INTEGER NOT NULL)")
+        val version = db.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) }
+        require((version ?: 0) <= 8) { "Database schema is newer than this ADM version" }
+        if (version == null) db.update("INSERT INTO adm_schema(version) VALUES(4)")
+        val identity = "BIGINT AUTO_INCREMENT PRIMARY KEY"
+        db.update("CREATE TABLE IF NOT EXISTS players(uuid VARCHAR(36) PRIMARY KEY,name VARCHAR(64) NOT NULL,ip VARCHAR(45) NOT NULL,first_login BIGINT NOT NULL,last_login BIGINT NOT NULL,player_rank INTEGER NOT NULL DEFAULT 0,immune BOOLEAN NOT NULL DEFAULT FALSE,INDEX players_ip(ip))")
+        db.update("CREATE TABLE IF NOT EXISTS names(name VARCHAR(64) NOT NULL,uuid VARCHAR(36) NOT NULL,first_seen BIGINT NOT NULL,last_seen BIGINT NOT NULL,PRIMARY KEY(name,uuid),INDEX names_lookup(name,last_seen))")
+        db.update("CREATE TABLE IF NOT EXISTS punishments(id $identity,target VARCHAR(36) NOT NULL,target_name VARCHAR(255) NOT NULL,ip VARCHAR(45),kind VARCHAR(16) NOT NULL,reason TEXT NOT NULL,staff VARCHAR(36) NOT NULL,staff_name VARCHAR(255) NOT NULL,created BIGINT NOT NULL,expires BIGINT,revoked BIGINT,cleared BOOLEAN NOT NULL DEFAULT FALSE,INDEX punishment_target(target,created),INDEX punishment_ip(ip,kind))")
+        db.update("CREATE TABLE IF NOT EXISTS ${localTable("frozen")}(uuid VARCHAR(36) PRIMARY KEY,staff VARCHAR(36) NOT NULL,created BIGINT NOT NULL)")
+        db.update("CREATE TABLE IF NOT EXISTS ${localTable("staff_snapshots")}(uuid VARCHAR(36) PRIMARY KEY,data LONGBLOB NOT NULL,created BIGINT NOT NULL)")
+        db.update("CREATE TABLE IF NOT EXISTS reports(id $identity,reporter VARCHAR(36) NOT NULL,reporter_name VARCHAR(64) NOT NULL,target VARCHAR(36) NOT NULL,target_name VARCHAR(64) NOT NULL,reason TEXT NOT NULL,created BIGINT NOT NULL,status VARCHAR(16) NOT NULL DEFAULT 'OPEN',claimed_by VARCHAR(255),closed_by VARCHAR(255),INDEX report_order(created,id))")
+        db.update("CREATE TABLE IF NOT EXISTS audit(id $identity,staff VARCHAR(36) NOT NULL,staff_name VARCHAR(255) NOT NULL,target VARCHAR(36) NOT NULL,target_name VARCHAR(255) NOT NULL,action VARCHAR(255) NOT NULL,details TEXT NOT NULL,created BIGINT NOT NULL,source VARCHAR(32) NOT NULL,INDEX audit_time(created,id),INDEX audit_staff(staff_name,created),INDEX audit_target(target_name,created),INDEX audit_action(action,created))")
+        db.update("CREATE TABLE IF NOT EXISTS hud_preferences(uuid VARCHAR(36) PRIMARY KEY,sounds BOOLEAN NOT NULL DEFAULT TRUE,confirmations BOOLEAN NOT NULL DEFAULT TRUE,compact BOOLEAN NOT NULL DEFAULT FALSE)")
+    }
+
+    private fun migrateShared(db: Connection) {
+        val identity = if (backend == "mysql") "BIGINT AUTO_INCREMENT PRIMARY KEY" else "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+        db.update("CREATE TABLE IF NOT EXISTS adm_sync(id $identity,server_id VARCHAR(36) NOT NULL,created BIGINT NOT NULL)")
+        if (backend == "h2") {
+            db.update("ALTER TABLE players ALTER COLUMN name VARCHAR(64)")
+            db.update("ALTER TABLE names ALTER COLUMN name VARCHAR_IGNORECASE(64)")
+            db.update("ALTER TABLE reports ALTER COLUMN reporter_name VARCHAR(64)")
+            db.update("ALTER TABLE reports ALTER COLUMN target_name VARCHAR(64)")
+        }
+        db.update("UPDATE adm_schema SET version=5 WHERE version<5")
+        ensureColumn(db, "punishments", "scope", "VARCHAR(80) NOT NULL DEFAULT 'global'")
+        ensureColumn(db, "punishments", "import_key", "VARCHAR(190)")
+        ensureColumn(db, "punishments", "origin", "VARCHAR(32) NOT NULL DEFAULT 'command'")
+        ensureIndex(db, "punishments", "punishment_scope", "target,kind,scope,revoked")
+        ensureIndex(db, "punishments", "punishment_active", "kind,revoked,expires")
+        ensureIndex(db, "punishments", "punishment_import", "import_key", true)
+        ensureIndex(db, "adm_sync", "sync_created", "created")
+        db.update("UPDATE adm_schema SET version=6 WHERE version<6")
+        val blob = if (backend == "mysql") "LONGBLOB" else "BLOB"
+        db.update("CREATE TABLE IF NOT EXISTS ${localTable("inventory_snapshots")}(uuid VARCHAR(36) PRIMARY KEY,inventory $blob NOT NULL,ender_chest $blob NOT NULL,created BIGINT NOT NULL)")
+        db.update("CREATE TABLE IF NOT EXISTS ${localTable("inventory_edits")}(uuid VARCHAR(36) PRIMARY KEY,before_data $blob NOT NULL,after_data $blob NOT NULL,staff VARCHAR(255) NOT NULL,created BIGINT NOT NULL)")
+        db.update("UPDATE adm_schema SET version=7 WHERE version<7")
+        db.update("CREATE TABLE IF NOT EXISTS appeals(id $identity,target VARCHAR(36) NOT NULL,target_name VARCHAR(255) NOT NULL,punishment BIGINT NOT NULL,message TEXT NOT NULL,created BIGINT NOT NULL,status VARCHAR(16) NOT NULL,claimed_by VARCHAR(255),resolution TEXT)")
+        ensureColumn(db, "appeals", "processing_since", "BIGINT NOT NULL DEFAULT 0")
+        ensureIndex(db, "appeals", "appeal_order", "created,id")
+        db.update("UPDATE appeals SET status='ACCEPTED' WHERE status='PROCESSING' AND punishment IN (SELECT id FROM punishments WHERE revoked IS NOT NULL)")
+        db.update("UPDATE appeals SET status='CLAIMED' WHERE status='PROCESSING' AND processing_since<?", System.currentTimeMillis() - 300_000)
+        db.update("UPDATE adm_schema SET version=8 WHERE version<8")
+    }
+
+    private fun hasColumn(db: Connection, table: String, column: String) = db.metaData.getColumns(db.catalog, null,
+        if (backend == "h2") table.uppercase() else table, if (backend == "h2") column.uppercase() else column).use { it.next() }
+
+    private fun ensureColumn(db: Connection, table: String, column: String, definition: String) {
+        if (hasColumn(db, table, column)) return
+        try { db.update("ALTER TABLE $table ADD COLUMN $column $definition") }
+        catch (failure: java.sql.SQLException) { if (!hasColumn(db, table, column)) throw failure }
+    }
+
+    private fun ensureIndex(db: Connection, table: String, name: String, columns: String, unique: Boolean = false) {
+        fun exists() = db.metaData.getIndexInfo(db.catalog, null, if (backend == "h2") table.uppercase() else table, false, false).use { rows ->
+            var found = false
+            while (rows.next()) if (rows.getString("INDEX_NAME").equals(name, true)) found = true
+            found
+        }
+        if (exists()) return
+        try { db.update("CREATE ${if (unique) "UNIQUE " else ""}INDEX $name ON $table($columns)") }
+        catch (failure: java.sql.SQLException) { if (!exists()) throw failure }
     }
 
     override fun <T> submit(work: (Connection) -> T): CompletableFuture<T> {
@@ -178,7 +266,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
     override fun resolve(input: String): CompletableFuture<StoredPlayer?> = submit { db ->
         val id = runCatching { UUID.fromString(input).toString() }.getOrNull()
         if (id != null) db.queryFirst("SELECT * FROM players WHERE uuid=?", id) { it.storedPlayer() }
-        else db.queryFirst("SELECT p.* FROM names n JOIN players p ON n.uuid=p.uuid WHERE n.name=? ORDER BY n.last_seen DESC LIMIT 1", input) { it.storedPlayer() }
+        else db.queryFirst("SELECT p.* FROM names n JOIN players p ON n.uuid=p.uuid WHERE LOWER(n.name)=LOWER(?) ORDER BY n.last_seen DESC LIMIT 1", input) { it.storedPlayer() }
     }
 
     private fun success(start: Long) {
@@ -186,7 +274,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
     }
 
     private fun failed(failure: Throwable) {
-        health = health.copy(state = "FAILED", lastError = failure.message ?: failure.javaClass.simpleName)
+        health = health.copy(state = "FAILED", lastError = failure.javaClass.simpleName)
         val signature = "${failure.javaClass.name}:${failure.message.orEmpty()}"
         val now = System.currentTimeMillis()
         val suppressed = synchronized(failureLogs) {
@@ -202,7 +290,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
         }
         if (suppressed != null) {
             val detail = if (suppressed == 0) "" else " ($suppressed identical failures suppressed in the last minute)"
-            plugin.logger.log(Level.SEVERE, "ADM database operation failed$detail", failure)
+            plugin.logger.severe("ADM database operation failed$detail: ${failure.javaClass.simpleName}. Check backend availability and schema; credentials are not logged.")
         }
     }
 

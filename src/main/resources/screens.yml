@@ -1,0 +1,51 @@
+config-version: 1
+show-staff-name: true
+show-punishment-id: true
+max-reason-length: 200
+date-format: 'yyyy-MM-dd HH:mm:ss z'
+timezone: UTC
+appeal-text: 'Think this is a mistake? Contact the staff team.'
+appeal-url: ''
+font: ''
+pre-kick:
+  enabled: false
+  delay-ticks: 0
+  sound: BLOCK_NOTE_BLOCK_BASS
+templates:
+  ban: |-
+    <dark_gray>━━━━━━━━━━━━━━━━━━━━━━━━━━━━</dark_gray>
+    <red><bold>ACCESS DENIED</bold></red>
+    <gray>{player}, you are banned from {server}.</gray>
+    <white>Reason: {reason}</white>
+    <gray>Staff: {staff} · Scope: {scope}</gray>
+    <yellow>Duration: {duration} · Expires: {expires}</yellow>
+    <dark_gray>ID: {id} · {date}</dark_gray>
+    <aqua>{appeal}</aqua>
+    <gray>ADM · Fair play matters</gray>
+    <dark_gray>━━━━━━━━━━━━━━━━━━━━━━━━━━━━</dark_gray>
+  tempban: |-
+    <gold><bold>TEMPORARILY BANNED</bold></gold>
+    <dark_gray>━━━━━━━━━━━━━━━━━━━━━━━━━━━━</dark_gray>
+    <white>{reason}</white>
+    <gray>Staff: {staff} · Scope: {scope}</gray>
+    <yellow>Remaining: {remaining} · Until: {expires}</yellow>
+    <gray>Duration: {duration} · ID: {id}</gray>
+    <aqua>{appeal}</aqua>
+    <dark_gray>{server} · {date}</dark_gray>
+  ipban: |-
+    <red><bold>CONNECTION BANNED</bold></red>
+    <dark_gray>━━━━━━━━━━━━━━━━━━━━━━━━━━━━</dark_gray>
+    <white>{reason}</white>
+    <gray>Staff: {staff} · Scope: {scope}</gray>
+    <yellow>Expires: {expires}</yellow>
+    <gray>ID: {id}</gray>
+    <aqua>{appeal}</aqua>
+    <dark_gray>ADM · {server}</dark_gray>
+  kick: |-
+    <gold><bold>DISCONNECTED</bold></gold>
+    <dark_gray>━━━━━━━━━━━━━━━━━━━━━━━━━━━━</dark_gray>
+    <white>{reason}</white>
+    <gray>Staff: {staff} · Scope: {scope}</gray>
+    <gray>ID: {id} · {date}</gray>
+    <aqua>{appeal}</aqua>
+    <dark_gray>ADM · {server}</dark_gray>

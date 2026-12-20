@@ -13,82 +13,44 @@ import org.bukkit.scheduler.BukkitTask
 import java.util.UUID
 
 class GrimCompatibility(private val plugin: JavaPlugin) : Listener, AutoCloseable {
+    private val bridges = mapOf("GrimAC" to ("adm.grim.exempt" to "grim.exempt"),
+        "Vulcan" to ("adm.vulcan.exempt" to "vulcan.bypass.*"), "Themis" to ("adm.themis.exempt" to "themis.bypass"))
     private val attachments = HashMap<UUID, PermissionAttachment>()
+    private val grants = HashMap<UUID, Set<String>>()
     private var refreshTask: BukkitTask? = null
 
-    fun enable() {
-        if (grimEnabled()) {
-            refreshOnlinePlayers()
-            startRefreshTask()
+    fun enable() = updateTask()
+    @EventHandler fun join(event: PlayerJoinEvent) { refreshOnlinePlayers() }
+    @EventHandler fun quit(event: PlayerQuitEvent) { remove(event.player) }
+    @EventHandler fun pluginEnable(event: PluginEnableEvent) { if (event.plugin.name in bridges) updateTask() }
+    @EventHandler fun pluginDisable(event: PluginDisableEvent) { if (event.plugin.name in bridges) updateTask(event.plugin.name) }
+
+    private fun updateTask(disabled: String? = null) {
+        refreshOnlinePlayers(disabled)
+        if (bridges.keys.any { it != disabled && plugin.server.pluginManager.isPluginEnabled(it) }) {
+            if (refreshTask == null) refreshTask = plugin.server.scheduler.runTaskTimer(plugin, Runnable { refreshOnlinePlayers() }, 40, 40)
+        } else { refreshTask?.cancel(); refreshTask = null }
+    }
+    fun refreshOnlinePlayers() = refreshOnlinePlayers(null)
+    private fun refreshOnlinePlayers(disabled: String?) {
+        val enabled = bridges.filterKeys { it != disabled && plugin.server.pluginManager.isPluginEnabled(it) }.values
+        plugin.server.onlinePlayers.forEach { player ->
+            val desired = enabled.filter { player.hasPermission(it.first) }.mapTo(HashSet()) { it.second }
+            if (grants[player.uniqueId].orEmpty() == desired) return@forEach
+            remove(player)
+            if (desired.isNotEmpty()) {
+                attachments[player.uniqueId] = player.addAttachment(plugin).also { attachment -> desired.forEach { attachment.setPermission(it, true) } }
+                grants[player.uniqueId] = desired
+            }
         }
     }
-
-    @EventHandler
-    fun join(event: PlayerJoinEvent) {
-        refresh(event.player)
-    }
-
-    @EventHandler
-    fun quit(event: PlayerQuitEvent) {
-        remove(event.player)
-    }
-
-    @EventHandler
-    fun pluginEnable(event: PluginEnableEvent) {
-        if (!event.plugin.name.equals("GrimAC", ignoreCase = true)) return
-        refreshOnlinePlayers()
-        startRefreshTask()
-    }
-
-    @EventHandler
-    fun pluginDisable(event: PluginDisableEvent) {
-        if (!event.plugin.name.equals("GrimAC", ignoreCase = true)) return
-        refreshTask?.cancel()
-        refreshTask = null
-        removeAll()
-    }
-
-    private fun startRefreshTask() {
-        if (refreshTask == null) {
-            refreshTask = plugin.server.scheduler.runTaskTimer(plugin, Runnable(::refreshOnlinePlayers), 20L, 40L)
-        }
-    }
-
-    private fun grimEnabled() = plugin.server.pluginManager.getPlugin("GrimAC")?.isEnabled == true
-
-    fun refreshOnlinePlayers() {
-        val grimAvailable = grimEnabled()
-        plugin.server.onlinePlayers.forEach { refresh(it, grimAvailable) }
-    }
-
-    private fun refresh(player: Player) = refresh(player, grimEnabled())
-
-    private fun refresh(player: Player, grimAvailable: Boolean) {
-        val id = player.uniqueId
-        val current = attachments[id]
-        val shouldExempt = grimAvailable && player.hasPermission("adm.grim.exempt")
-        if (shouldExempt && current == null) {
-            attachments[id] = player.addAttachment(plugin, "grim.exempt", true)
-        } else if (!shouldExempt && current != null) {
-            player.removeAttachment(current)
-            attachments.remove(id)
-        }
-    }
-
     private fun remove(player: Player) {
-        attachments.remove(player.uniqueId)?.let(player::removeAttachment)
+        attachments.remove(player.uniqueId)?.let { runCatching { player.removeAttachment(it) } }
+        grants.remove(player.uniqueId)
     }
-
-    private fun removeAll() {
-        attachments.forEach { (id, attachment) ->
-            plugin.server.getPlayer(id)?.removeAttachment(attachment)
-        }
-        attachments.clear()
-    }
-
     override fun close() {
-        refreshTask?.cancel()
-        refreshTask = null
-        removeAll()
+        refreshTask?.cancel(); refreshTask = null
+        attachments.keys.toList().forEach { plugin.server.getPlayer(it)?.let(::remove) }
+        attachments.clear(); grants.clear()
     }
 }

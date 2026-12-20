@@ -30,7 +30,34 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
     override fun disable() = Unit
     override fun suggestions(command: String, completed: List<String>) = if (completed.isEmpty()) names() else emptyList()
 
-    fun isMuted(target: UUID) = punishments.mutes[target]?.active() == true
+    fun isMuted(target: UUID) = punishments.cachedMute(target) != null
+
+    fun revokeById(actor: CommandActor, punishmentId: Long): CompletableFuture<ActionResult> {
+        val result = CompletableFuture<ActionResult>()
+        storage.submit { db -> db.query("SELECT * FROM punishments WHERE id=?", punishmentId) { it.punishment() }.firstOrNull() }
+            .whenComplete { punishment, error -> scheduler.main(Runnable {
+                if (error != null || punishment == null) { result.complete(ActionResult.failure("storage.unavailable")); return@Runnable }
+                val node = if (punishment.kind == "MUTE") "adm.mod.unmute" else "adm.admin.unban"
+                check(actor, "appeals", node)?.let { result.complete(it); return@Runnable }
+                storage.resolve(punishment.target.toString()).whenComplete { target, failure -> scheduler.main(Runnable {
+                    if (failure != null || target == null) { result.complete(ActionResult.failure("storage.unavailable")); return@Runnable }
+                    offlineHierarchy(actor, target)?.let { result.complete(it); return@Runnable }
+                    storage.submit { db -> db.transaction {
+                        val changed = db.update("UPDATE punishments SET revoked=?,cleared=TRUE WHERE id=? AND revoked IS NULL", System.currentTimeMillis(), punishmentId)
+                        if (changed > 0) punishments.changed(db)
+                        changed
+                    } }.whenComplete { changed, problem -> scheduler.main(Runnable {
+                        if (problem != null || changed == 0) result.complete(ActionResult.failure("reports.no-change")) else {
+                            punishments.mutes.remove(target.id)
+                            punishments.muteSets.computeIfPresent(target.id) { _, rows -> rows.filter { it.id != punishmentId } }
+                            audit(actor, target, "APPEAL_REVOKE", "punishment=$punishmentId", punishment.scope)
+                            result.complete(ActionResult.success("punishment.success", mapOf("action" to "revoke", "target" to target.name)))
+                        }
+                    }) }
+                }) }
+            }) }
+        return result
+    }
 
     fun page(actor: CommandActor, command: String, input: String, requested: Int, size: Int,
              kind: String = "*"): CompletableFuture<ServicePage<String>> {
@@ -77,17 +104,31 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
             if (command == "alts") "${it.getString("name")} (${it.getString("uuid")}) last login ${Instant.ofEpochMilli(it.getLong("last_login"))}"
             else {
                 val item = it.punishment()
-                "#${item.id} ${item.kind} ${item.reason} | ${item.staff} | ${Instant.ofEpochMilli(item.created)} | expires ${item.expires?.let(Instant::ofEpochMilli) ?: "never"} | ${if (item.active()) "active" else "ended"}"
+                "#${item.id} ${item.kind} [${item.scope}] ${item.reason} | ${item.staff} | ${Instant.ofEpochMilli(item.created)} | expires ${item.expires?.let(Instant::ofEpochMilli) ?: "never"} | ${if (item.active()) "active" else "ended"}"
             }
         }
         ServicePage(page, pages, rows)
     } }
 
     override fun execute(actor: CommandActor, command: String, arguments: String): ActionResult {
+        val input = words(arguments)
+        val presetIndex = input.indexOfFirst { it.startsWith("@") }
+        if (presetIndex > 0) {
+            val preset = settings.current().value("punishments.presets.${input[presetIndex].removePrefix("@")}") as? Map<*, *>
+                ?: return usage("Unknown punishment preset")
+            val action = preset["action"] as? String ?: command
+            if (action !in listOf("ban", "tempban", "mute", "tempmute", "warn", "kick")) return usage("Invalid preset action")
+            val reason = (preset["reason"] as? String ?: "Preset punishment").replace("@", "")
+            val duration = if (action.startsWith("temp")) " ${preset["duration"] as? String ?: "1h"}" else ""
+            val flags = input.subList(1, presetIndex).joinToString(" ")
+            return execute(actor, action, "${input[0]}$duration $flags $reason")
+        }
         val tier = if (command in listOf("mute", "tempmute", "unmute", "warn", "warnings", "clearwarnings", "kick")) "mod" else "admin"
         check(actor, command, "adm.$tier.$command")?.let { return it }
         if (storage.health.state != "CONNECTED") return ActionResult.failure("storage.unavailable")
-        val args = words(arguments)
+        val scoped = try { scopedArguments(words(arguments), command in listOf("mute", "tempmute", "warn")) }
+            catch (invalid: IllegalArgumentException) { return usage("/$command <player> [-s server-id|-w world] [--silent] [reason]") }
+        val args = scoped.words
         if (args.isEmpty()) return usage("/$command <player>${if (command.startsWith("temp")) " <duration>" else ""} [reason/page]")
         val read = command in listOf("warnings", "history", "alts")
         val page = if (read) args.getOrNull(1)?.toIntOrNull() ?: if (args.size == 1) 1 else 0 else 1
@@ -143,7 +184,7 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
                 }
             }
             val target = allTargets.firstOrNull() ?: StoredPlayer(UUID(0, 0), ip!!, ip, 0, 0, 0, false)
-            if (read) readPage(actor, command, target, page) else change(actor, command, target, ip, reason, duration)
+            if (read) readPage(actor, command, target, page) else change(actor, command, target, ip, reason, duration, scoped.scope, scoped.silent)
         }) }
         permissions.record(actor, command)
         return ActionResult.success("storage.working")
@@ -156,7 +197,7 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         return if (target.immune || hierarchy.rank(staff) <= rank) ActionResult.failure("command.hierarchy", mapOf("target" to target.name)) else null
     }
 
-    private fun change(actor: CommandActor, command: String, target: StoredPlayer, ip: String?, reason: String, duration: Long?) {
+    private fun change(actor: CommandActor, command: String, target: StoredPlayer, ip: String?, reason: String, duration: Long?, scope: String = "global", silent: Boolean = false) {
         if (command == "kick" && Bukkit.getPlayer(target.id) == null) {
             messages.send(actor, ActionResult.failure("punishment.online-only"))
             return
@@ -170,9 +211,10 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
                     else -> if (ip != null) db.update("UPDATE punishments SET revoked=? WHERE ip=? AND kind='IPBAN' AND revoked IS NULL", now, ip)
                         else db.update("UPDATE punishments SET revoked=? WHERE (target=? AND kind='BAN' OR ip=? AND kind='IPBAN') AND revoked IS NULL", now, target.id.toString(), target.ip)
                 }
+                punishments.changed(db)
             } }
             finish(actor, target, command, reason, operation) {
-                if (command == "unmute") punishments.mutes.remove(target.id)
+                if (command == "unmute") { punishments.mutes.remove(target.id); punishments.muteSets.remove(target.id) }
             }
             return
         }
@@ -191,21 +233,28 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
             }
             Escalation(count, action, durationMillis(rule["duration"] as? String ?: "") ?: return@mapNotNull null)
         } ?: emptyList()
-        punishments.apply(target, actor, kind, reason, duration, escalations).whenComplete { actions, error -> scheduler.main(Runnable {
+        punishments.apply(target, actor, kind, reason, duration, escalations, scope).whenComplete { actions, error -> scheduler.main(Runnable {
             if (error != null) {
                 messages.send(actor, ActionResult.failure("storage.unavailable"))
                 return@Runnable
             }
             actions.forEach { action ->
-                audit(actor, target, action.kind, action.reason)
-                if (action.kind == "MUTE" && Bukkit.getPlayer(target.id) != null) punishments.mutes[target.id] = action
-                if (action.kind in listOf("BAN", "KICK")) Bukkit.getPlayer(target.id)?.kick(messages.render(ActionResult.success("punishment.disconnect",
-                    mapOf("action" to action.kind, "reason" to action.reason, "expires" to (action.expires?.let(Instant::ofEpochMilli)?.toString() ?: "permanent")))))
-                if (action.kind == "IPBAN") Bukkit.getOnlinePlayers().filter { it.address?.address?.hostAddress == target.ip }
-                    .toList().forEach { it.kick(messages.render(ActionResult.success("punishment.disconnect", mapOf("action" to "IPBAN", "reason" to reason, "expires" to "permanent")))) }
+                audit(actor, target, action.kind, action.reason, action.scope, action.expires?.let { "${(it - action.created) / 1000}s" } ?: "permanent")
+                val applicable = scopeMatches(action.scope, storage.serverId, Bukkit.getPlayer(target.id)?.world?.name)
+                if (action.kind == "MUTE" && Bukkit.getPlayer(target.id) != null && applicable) punishments.mutes[target.id] = action
+                if (action.kind == "MUTE" && Bukkit.getPlayer(target.id) != null) punishments.cache(target.id,
+                    listOf(action) + punishments.muteSets[target.id].orEmpty().filter { it.scope != action.scope })
+                if (action.kind in listOf("BAN", "KICK") && applicable) Bukkit.getPlayer(target.id)?.let { kick(it, action) }
+                if (action.kind == "IPBAN" && applicable) Bukkit.getOnlinePlayers().filter { it.address?.address?.hostAddress == target.ip }
+                    .toList().forEach { kick(it, action) }
                 if (action.kind == "WARN") Bukkit.getPlayer(target.id)?.sendMessage(messages.render(ActionResult.success("punishment.warned", mapOf("reason" to reason))))
             }
             messages.send(actor, ActionResult.success("punishment.success", mapOf("action" to command, "target" to target.name)))
+            if (!silent && settings.current().value("punishments.broadcasts.enabled") == true) {
+                val broadcast = messages.render(ActionResult.success("punishment.broadcast", mapOf("staff" to actor.name(), "target" to target.name,
+                    "action" to command, "reason" to reason, "scope" to scope)))
+                Bukkit.getOnlinePlayers().forEach { it.sendMessage(broadcast) }
+            }
         }) }
     }
 
@@ -228,14 +277,19 @@ class PunishmentService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         }) }
     }
 
-    private fun audit(actor: CommandActor, target: StoredPlayer, action: String, reason: String) {
+    private fun audit(actor: CommandActor, target: StoredPlayer, action: String, reason: String, scope: String = "global", duration: String = "") {
         plugin.server.servicesManager.load(AuditSink::class.java)?.record(AuditEvent(Instant.now(), actor.playerId() ?: UUID(0, 0),
-            actor.name(), target.id, target.name, "PUNISHMENT", action, mapOf("reason" to reason, "source" to "COMMAND")))
+            actor.name(), target.id, target.name, "PUNISHMENT", action, mapOf("reason" to reason, "scope" to scope, "duration" to duration, "source" to "COMMAND")))
     }
 
     private fun literalIp(input: String): String? {
         if (!input.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) && !(input.contains(':') && input.matches(Regex("[0-9a-fA-F:.]+")))) return null
         return runCatching { InetAddress.getByName(input).hostAddress }.getOrNull()
+    }
+
+    private fun kick(player: org.bukkit.entity.Player, punishment: Punishment) {
+        val screens = plugin.server.servicesManager.load(com.tecnor.adm.service.ScreenService::class.java)
+        if (screens != null) screens.kick(player, punishment) else player.kick(net.kyori.adventure.text.Component.text("${punishment.kind}: ${punishment.reason.take(200)}"))
     }
 
     private data class TargetLookup(val players: List<StoredPlayer>, val tooMany: Boolean = false)

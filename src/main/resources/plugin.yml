@@ -1,0 +1,6 @@
+name: ADM
+version: 1.0.0-rc1
+main: com.tecnor.adm.loader.UnsupportedServerPlugin
+api-version: '1.21'
+authors: [voidles02]
+description: ADM requires Paper; this entry point only reports unsupported servers.

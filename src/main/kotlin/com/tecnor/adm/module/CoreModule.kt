@@ -66,6 +66,18 @@ class CoreModule(
                         .then(Commands.literal("reload").executes { execute(it.source, service::reload) })
                         .then(Commands.literal("storage-info").executes { execute(it.source, service::storageInfo) })
                         .then(Commands.literal("database").executes { execute(it.source, service::database) })
+                        .then(Commands.literal("anticheat")
+                            .requires { it.sender.hasPermission("adm.admin.anticheat.manage") }
+                            .executes { context -> execute(context.source) { actor -> anticheat(actor, "status") } }
+                            .then(Commands.argument("action", StringArgumentType.greedyString())
+                                .suggests { _, builder ->
+                                    val parts = builder.remaining.split(' ')
+                                    val feature = modules.features().firstOrNull { it.id() == "anticheat" }
+                                    feature?.service?.suggestions("anticheat", parts.dropLast(1))
+                                        ?.filter { it.startsWith(parts.last(), true) }?.forEach { builder.suggest(it) }
+                                    builder.buildFuture()
+                                }
+                                .executes { context -> execute(context.source) { actor -> anticheat(actor, StringArgumentType.getString(context, "action")) } }))
                         .then(Commands.literal("cleanup").executes { execute(it.source, service::cleanup) })
                         .then(Commands.literal("log")
                             .executes { execute(it.source) { actor -> service.log(actor, "") } }
@@ -73,8 +85,33 @@ class CoreModule(
                                 .executes { context -> execute(context.source) { actor ->
                                     service.log(actor, StringArgumentType.getString(context, "filters"))
                                 } }))
-                        .then(Commands.literal("debug").executes { execute(it.source, service::debug) })
-                    event.registrar().register(root.build(), "ADM administration commands", commands.aliases())
+                        .then(Commands.literal("debug").executes { execute(it.source, service::debug) }
+                            .then(Commands.literal("dump").requires { it.sender.hasPermission("adm.admin.debug") }
+                                .executes { context -> execute(context.source) { actor ->
+                                    modules.features().firstOrNull { it.id() == "support" }?.service?.execute(actor, "support-dump", "")
+                                        ?: ActionResult.failure("command.module-unavailable", mapOf("module" to "support"))
+                                } }))
+                    modules.features().forEach { feature ->
+                        feature.service.coreCommands.forEach { command ->
+                            root.then(Commands.literal(command)
+                                .executes { context -> execute(context.source) { actor -> feature.service.execute(actor, command, "") } }
+                                .then(Commands.argument("arguments", StringArgumentType.greedyString())
+                                    .suggests { _, builder -> suggestions(feature.service, command, builder) }
+                                    .executes { context -> execute(context.source) { actor ->
+                                        feature.service.execute(actor, command, StringArgumentType.getString(context, "arguments"))
+                                    } }))
+                        }
+                    }
+                    val disabled = ((plugin as? com.tecnor.adm.ADMPlugin)?.settings()?.startup()?.value("commands.disabled") as? List<*>)?.filterIsInstance<String>().orEmpty()
+                    val coreLabels = (listOf(commands.name()) + commands.aliases()).filter { it !in disabled && "adm:$it" !in disabled }
+                    if (coreLabels.isNotEmpty()) {
+                        if (coreLabels.first() == commands.name()) event.registrar().register(root.build(), "ADM administration commands", coreLabels.drop(1))
+                        else {
+                            val replacement = Commands.literal(coreLabels.first()).requires { supported(it.sender) }.executes { execute(it.source, service::help) }
+                            root.build().children.forEach { replacement.then(it) }
+                            event.registrar().register(replacement.build(), "ADM administration commands", coreLabels.drop(1))
+                        }
+                    }
                     val consoleStatus = Commands.literal("ADM-Console")
                         .requires { it.sender is ConsoleCommandSender }
                         .executes { context ->
@@ -111,7 +148,13 @@ class CoreModule(
         val player = event.player
         if (player.hasPermission("adm.tier.mod") || player.hasPermission("adm.tier.admin") ||
             player.hasPermission("adm.tier.owner")) return
-        event.commands.removeIf { it.lowercase() in commandLabels }
+        val disabled = ((plugin as? com.tecnor.adm.ADMPlugin)?.settings()?.startup()?.value("commands.disabled") as? List<*>)?.filterIsInstance<String>().orEmpty()
+        event.commands.removeIf { label ->
+            if (label.lowercase() !in commandLabels || label in disabled) false else {
+                val command = plugin.server.commandMap.getCommand(label)
+                command !is org.bukkit.command.PluginIdentifiableCommand || command.plugin === plugin
+            }
+        }
     }
 
     override fun onReload(snapshot: SettingsSnapshot) {
@@ -132,4 +175,25 @@ class CoreModule(
     }
 
     private fun supported(sender: CommandSender) = sender is Player || sender is ConsoleCommandSender
+
+    private fun suggestions(service: FeatureService, command: String, builder: com.mojang.brigadier.suggestion.SuggestionsBuilder): java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions> {
+        val future = java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>()
+        val action = Runnable {
+            try {
+                val input = builder.remaining
+                val space = input.lastIndexOf(' ')
+                val completed = if (space < 0) emptyList() else input.substring(0, space).trim().split(Regex("\\s+"))
+                val prefix = input.substring(space + 1)
+                val output = builder.createOffset(builder.start + space + 1)
+                service.suggestions(command, completed).filter { it.startsWith(prefix, true) }.take(50).forEach { output.suggest(it) }
+                future.complete(output.build())
+            } catch (_: Exception) { future.complete(builder.build()) }
+        }
+        if (org.bukkit.Bukkit.isPrimaryThread()) action.run() else if (!com.tecnor.adm.core.SchedulerHelper(plugin).main(action)) future.complete(builder.build())
+        return future
+    }
+
+    private fun anticheat(actor: CommandActor, arguments: String): ActionResult =
+        modules.features().firstOrNull { it.id() == "anticheat" }?.service?.execute(actor, "anticheat", arguments)
+            ?: ActionResult.failure("command.module-unavailable", mapOf("module" to "anticheat"))
 }

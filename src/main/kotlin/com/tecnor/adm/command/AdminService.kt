@@ -38,6 +38,7 @@ class AdminService(
     private lateinit var storage: Storage
     private lateinit var auditLog: AuditLogService
     private var debugging = false
+    var helpHandler: ((CommandActor) -> ActionResult)? = null
     private val originalLogLevel = plugin.logger.level
 
     val isDebugging: Boolean get() = debugging
@@ -50,17 +51,20 @@ class AdminService(
         check(actor, "adm.admin.storage-info")?.let { return it }
         val health = storage.health
         return ActionResult.success("storage.info", mapOf("state" to health.state,
-            "success" to health.lastSuccess.toString(), "latency" to health.latencyMs.toString(), "error" to health.lastError))
+            "success" to health.lastSuccess.toString(), "latency" to health.latencyMs.toString(), "error" to health.lastError,
+            "backend" to storage.backend, "server" to storage.serverId, "sync" to storage.syncLagMs.toString()))
     }
 
     fun database(actor: CommandActor): ActionResult {
         check(actor, "adm.admin.database")?.let { return it }
+        if (storage.backend != "h2") return ActionResult.success("support.output", mapOf("details" to "MySQL/MariaDB backend; server-id=${storage.serverId}. JDBC credentials are never displayed."))
         val path = plugin.dataFolder.toPath().resolve("adm.mv.db").toAbsolutePath().normalize()
         permissions.record(actor, "database")
         return ActionResult.success("storage.database", mapOf("path" to path.toString()))
     }
 
     fun help(actor: CommandActor): ActionResult {
+        helpHandler?.let { return it(actor) }
         unavailable()?.let { return it }
         if (listOf("version", "reload", "debug", "storage-info", "database", "log", "cleanup").none { actor.hasPermission("adm.admin.$it") }) {
             return ActionResult.failure("command.no-permission")
@@ -112,8 +116,8 @@ class AdminService(
         val candidate = try {
             settings.readForReload()
         } catch (exception: Exception) {
-            plugin.logger.log(Level.WARNING, "ADM settings reload rejected.", exception)
-            val error = exception.message ?: exception.javaClass.simpleName
+            plugin.logger.warning("ADM settings reload rejected (${exception.javaClass.simpleName}); values omitted to protect secrets.")
+            val error = "Invalid configuration (${exception.javaClass.simpleName}); check the YAML files and documented ranges"
             dispatch(Runnable {
                 try {
                     if (accepting.get()) messages.send(actor, ActionResult.failure("reload.invalid", mapOf("error" to error)))

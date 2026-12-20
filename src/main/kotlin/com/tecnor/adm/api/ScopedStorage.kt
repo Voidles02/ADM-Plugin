@@ -16,6 +16,10 @@ object StorageTaskScope {
 
 class ScopedStorage(private val backing: Storage, private val module: String) : Storage {
     override val health get() = backing.health
+    override val backend get() = backing.backend
+    override val serverId get() = backing.serverId
+    override val syncLagMs get() = backing.syncLagMs
+    override fun localTable(name: String) = backing.localTable(name)
     override val pendingTasks get() = backing.pendingTasks
     override fun pendingByModule() = backing.pendingByModule()
     override fun <T> submit(work: (Connection) -> T): CompletableFuture<T> = StorageTaskScope.within(module) { backing.submit(work) }

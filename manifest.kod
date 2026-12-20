@@ -1,3 +1,4 @@
 include:
   - kotlin-stdlib
   - h2
+  - mysql-connector-j

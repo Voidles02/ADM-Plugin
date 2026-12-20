@@ -105,6 +105,7 @@ class InvseeView(private val staff: Player, val target: Player, title: Component
     fun drag(event: InventoryDragEvent): Runnable? {
         if (event.rawSlots.none { it < inventory.size }) return null
         event.isCancelled = true
+        if (target.uniqueId == staff.uniqueId && event.rawSlots.any { it >= inventory.size }) return null
         val expected = mutableMapOf<Int, ItemStack?>()
         for (raw in event.rawSlots) {
             if (raw < inventory.size && (raw !in 0 until 41 || inventory.getItem(raw) != target.inventory.getItem(raw))) {

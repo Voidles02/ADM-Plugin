@@ -34,6 +34,7 @@ class VanishService(
     private data class State(val level: Int, val pickup: Boolean)
     private val vanished = mutableMapOf<UUID, State>()
     private var refreshTask: BukkitTask? = null
+    private val persistentKey = org.bukkit.NamespacedKey(plugin, "saved_vanish_level")
 
     private fun syncRefreshTask() {
         if (vanished.isNotEmpty() && refreshTask == null) {
@@ -96,6 +97,7 @@ class VanishService(
     }
 
     private fun deactivate(actor: CommandActor, player: Player): ActionResult {
+        player.persistentDataContainer.remove(persistentKey)
         val state = vanished.remove(player.uniqueId) ?: return done(actor, "vanish", "vanish.disabled")
         player.canPickupItems = state.pickup
         Bukkit.getOnlinePlayers().forEach { it.showPlayer(plugin, player) }
@@ -165,7 +167,15 @@ class VanishService(
     @EventHandler(priority = EventPriority.HIGHEST)
     fun onJoin(event: PlayerJoinEvent) {
         val player = event.player
-        if (config.current().value("vanish.on-join") == true && player.hasPermission("adm.admin.vanish.join") &&
+        if (!com.tecnor.adm.integration.AuthGate.ready(player)) {
+            com.tecnor.adm.integration.AuthGate.afterLogin(player) { onJoin(event) }
+            return
+        }
+        val saved = if (config.current().value("vanish.persist-across-rejoin") == true) player.persistentDataContainer.get(persistentKey, org.bukkit.persistence.PersistentDataType.INTEGER) else null
+        if (saved != null && player.hasPermission("adm.admin.vanish") && player.hasPermission("adm.vanish.level.$saved")) {
+            activate(player, saved)
+            event.joinMessage(null)
+        } else if (config.current().value("vanish.on-join") == true && player.hasPermission("adm.admin.vanish.join") &&
             player.hasPermission("adm.admin.vanish") && player.hasPermission("adm.vanish.level.${level(player)}")) {
             activate(player, level(player))
             event.joinMessage(null)
@@ -178,6 +188,8 @@ class VanishService(
     @EventHandler(priority = EventPriority.HIGHEST)
     fun onQuit(event: PlayerQuitEvent) {
         val state = vanished.remove(event.player.uniqueId) ?: return
+        if (config.current().value("vanish.persist-across-rejoin") == true) event.player.persistentDataContainer.set(persistentKey, org.bukkit.persistence.PersistentDataType.INTEGER, state.level)
+        else event.player.persistentDataContainer.remove(persistentKey)
         event.quitMessage(null)
         event.player.canPickupItems = state.pickup
         syncRefreshTask()

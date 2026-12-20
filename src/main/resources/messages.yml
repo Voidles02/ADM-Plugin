@@ -1,4 +1,28 @@
+config-version: 1
 prefix: '<dark_gray>[<aqua>ADM</aqua>]</dark_gray> '
+support:
+  output: '<prefix><gray><details></gray>'
+  done: '<prefix><green>Done.</green>'
+  dump-failed: '<prefix><red>Could not write the sanitized support dump.</red>'
+updates:
+  available: '<prefix><yellow>ADM <version> is available. Review release notes before upgrading.</yellow>'
+imports:
+  legacy-unsafe: '<prefix><yellow>Legacy ADM import is disabled because no validated legacy schema is available. Keep your original database backed up.</yellow>'
+  busy: '<prefix><yellow>An import is already running.</yellow>'
+  result: '<prefix><gray><result></gray>'
+appeals:
+  not-muted: '<prefix><yellow>You do not have an active mute to appeal.</yellow>'
+  result: '<prefix><gray><result></gray>'
+pm:
+  sent: '<dark_gray>[<aqua>You → <target></aqua>]</dark_gray> <white><message></white>'
+  received: '<dark_gray>[<aqua><staff> → You</aqua>]</dark_gray> <white><message></white>'
+  ignore: '<prefix><gray>Ignoring <target>: <state>. Ignores reset on logout.</gray>'
+  unavailable: '<prefix><yellow>This player is not accepting your private messages.</yellow>'
+filter:
+  blocked: '<prefix><red>Your message was blocked by the chat filter.</red>'
+  alert: '<prefix><yellow>Chat filter triggered by <target>.</yellow>'
+screens:
+  done: '<prefix><green>Screen action completed.</green>'
 command:
   help: '<prefix><gray>Commands: /<command> version, reload, debug, storage-info, database, log, cleanup</gray>'
   no-permission: '<prefix><red>You do not have permission to do that.</red>'
@@ -116,7 +140,7 @@ anticheat:
   not-found: '<prefix><red>Supported anti-cheat <name> is not installed.</red>'
   unsupported: '<prefix><red>That anti-cheat is not supported by ADM.</red>'
   status: '<prefix><gray>Connected anti-cheat: <name> (<state>).</gray>'
-  not-connected: '<prefix><red>Connect to a supported anti-cheat first with /adm-connect <name>.</red>'
+  not-connected: '<prefix><red>Connect first with /adm anticheat connect followed by the plugin name.</red>'
   already-state: '<prefix><yellow><name> is already <state>.</yellow>'
   toggled: '<prefix><green><name> is now <state>.</green>'
   toggle-failed: '<prefix><red>Could not change the state of <name>; check the server log.</red>'
@@ -132,6 +156,7 @@ inventory:
   offline-ender: '<prefix><red>Offline access unavailable.</red>'
   offline-invsee: '<prefix><red>Offline inventory data is unavailable.</red>'
   offline-data-unavailable: '<prefix><red>No cached inventory is available yet. The player must join and leave while ADM is installed before offline viewing or editing works.</red>'
+  offline-edit-help: '<prefix><yellow>Pending snapshot edit: click two slots to swap them. No items transfer to/from your inventory. Changes apply after validation on next login.</yellow>'
   open-failed: '<prefix><red>The inventory could not be opened.</red>'
   self-edit: '<prefix><red>You cannot edit this inventory.</red>'
 
@@ -150,7 +175,7 @@ vanish:
   fake-quit: '<yellow><target> left the game</yellow>'
 
 storage:
-  info: '<prefix><gray>Storage: <state><newline>Last success (epoch ms): <success><newline>Last latency: <latency>ms<newline>Last error: <error></gray>'
+  info: '<prefix><gray>Storage: <state> (<backend>)<newline>Server: <server><newline>Sync lag: <sync>ms<newline>Last success (epoch ms): <success><newline>Last latency: <latency>ms<newline>Last error: <error></gray>'
   database: '<prefix><gray>Embedded H2 database file: <yellow><path></yellow><newline>Stop the server before copying or replacing this file. ADM does not expose the database over the network.</gray>'
   unavailable: '<prefix><red>Storage is unavailable. Check /adm storage-info and the server log.</red>'
   working: '<prefix><gray>Request queued.</gray>'
@@ -158,7 +183,8 @@ storage:
   page: '<prefix><gray><type> for <target> — page <page>/<pages><newline><rows></gray>'
 
 punishment:
-  duration: '<prefix><red>Invalid duration. Use 30m, 2h, 7d, or 30d.</red>'
+  duration: '<prefix><red>Invalid duration. Examples: 30m, 2h, 7d, 1w, 1d12h.</red>'
+  broadcast: '<prefix><yellow><staff> used <action> on <target> [<scope>]: <reason></yellow>'
   ip-target-limit: '<prefix><red>This IP has more than <limit> stored players; no punishment was applied.</red>'
   success: '<prefix><green><action> applied to <target>.</green>'
   online-only: '<prefix><red>This action requires an online player.</red>'

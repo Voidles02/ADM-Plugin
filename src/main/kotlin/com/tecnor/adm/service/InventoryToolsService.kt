@@ -51,7 +51,8 @@ class InventoryToolsService(
     permissions: PermissionService,
     private val messages: MessageService,
     private val providers: EnderChestProviderRegistry,
-    private val ioExecutor: Executor
+    private val ioExecutor: Executor,
+    private val hierarchy: com.tecnor.adm.core.HierarchyService
 ) : ServiceSupport(plugin, modules, permissions), Listener {
     override val id = "inventory"
     override val commands = listOf(CommandSpec("endersee"), CommandSpec("enderedit"), CommandSpec("invsee"))
@@ -71,18 +72,22 @@ class InventoryToolsService(
         val invsee: InvseeView? = null,
         var previous: List<String> = emptyList(),
         val source: String = com.tecnor.adm.api.ActionOrigin.current(),
-        var flushTask: BukkitTask? = null
+        var flushTask: BukkitTask? = null,
+        var selectedSlot: Int = -1
     )
 
     private val sessions = mutableMapOf<UUID, Session>()
     private val locks = mutableMapOf<UUID, UUID>()
-    private val offlineInventories = OfflineInventoryStore(plugin)
+    private val offlineInventories by lazy { OfflineInventoryStore(checkNotNull(plugin.server.servicesManager.load(Storage::class.java))) }
+    private val restoringOffline = mutableSetOf<UUID>()
+    private var active = false
     private val scheduler = SchedulerHelper(plugin)
     private var refreshTask: BukkitTask? = null
 
     fun isLocked(target: UUID) = target in locks
 
     override fun enable() {
+        active = true
         providers.register(plugin, VanillaEnderChestProvider())
         providers.onRemoval { provider ->
             sessions.values.filter { it.provider === provider }.toList().forEach { close(it) }
@@ -103,9 +108,10 @@ class InventoryToolsService(
     }
 
     override fun disable() {
+        active = false
         try {
             closeAll()
-            plugin.server.onlinePlayers.toList().forEach { offlineInventories.captureAsync(it, ioExecutor) }
+            plugin.server.onlinePlayers.forEach { offlineInventories.capture(it) }
         } finally {
             refreshTask?.cancel()
             providers.unregisterAll(plugin)
@@ -122,11 +128,15 @@ class InventoryToolsService(
     override fun execute(actor: CommandActor, command: String, arguments: String): ActionResult {
         check(actor, command, "adm.admin.$command")?.let { return it }
         val args = words(arguments)
-        if (args.size != 1) return usage("/$command <player>")
+        if (args.size !in 1..2 || args.size == 2 && (command != "invsee" || args[1] != "edit")) return usage("/$command <player> [edit]")
         val staff = actor.playerId()?.let(Bukkit::getPlayer) ?: return ActionResult.failure("command.player-only")
-        val target = findTarget(args.single()) ?: return if (resolveStoredTarget(actor, command, args.single())) {
+        val input = args[0]
+        val target = findTarget(input) ?: return if (resolveStoredTarget(actor, command, input)) {
             ActionResult.success("storage.working")
-        } else ActionResult.failure("command.player-not-found", mapOf("target" to args.single()))
+        } else ActionResult.failure("command.player-not-found", mapOf("target" to input))
+        target.player?.let { hierarchy.check(actor, it)?.let { denied -> return denied } }
+        if (!target.isOnline && (command == "invsee" || providers.providers().none { it.supportsOffline && it.supports(target.uniqueId) }))
+            return openOffline(actor, staff, target, command, command == "enderedit" || args.getOrNull(1) == "edit")
         if (command == "invsee") return openInvsee(actor, staff, target)
         val editable = command == "enderedit"
         close(sessions[staff.uniqueId])
@@ -180,29 +190,7 @@ class InventoryToolsService(
     private fun openInvsee(actor: CommandActor, staff: Player, offline: OfflinePlayer): ActionResult {
         val target = offline.player
         if (target == null) {
-            val snapshot = offlineInventories.load(offline.uniqueId)
-                ?: return ActionResult.failure("inventory.offline-data-unavailable")
-            val protection = plugin.server.servicesManager.load(StaffToolsService::class.java)
-            val editable = actor.hasPermission("adm.admin.invsee.edit") && protection?.isProtected(staff.uniqueId) != true
-            close(sessions[staff.uniqueId])
-            val targetName = offline.name ?: offline.uniqueId.toString()
-            val inventory = Bukkit.createInventory(null, 45, messages.render(ActionResult.success("inventory.title",
-                mapOf("target" to targetName, "type" to "Inventory"))))
-            snapshot.inventory.take(41).forEachIndexed { index, item -> inventory.setItem(index, item?.clone()) }
-            val session = Session(staff, offline.uniqueId, targetName, inventory, editable, null, null,
-                kind = "inventory", offlineSnapshot = snapshot)
-            if (editable) session.previous = contents(session)
-            sessions[staff.uniqueId] = session
-            syncInvseeRefreshTask()
-            staff.closeInventory()
-            staff.openInventory(inventory)
-            if (staff.openInventory.topInventory != inventory) {
-                close(session)
-                return ActionResult.failure("inventory.open-failed")
-            }
-            audit(session, "access", mapOf("mode" to if (editable) "edit" else "read-only"))
-            return done(actor, "invsee", "inventory.opened", mapOf("target" to targetName,
-                "mode" to if (editable) "editable" else "read-only"))
+            return openOffline(actor, staff, offline, "invsee", false)
         }
         val protection = plugin.server.servicesManager.load(StaffToolsService::class.java)
         if (protection?.isProtected(target.uniqueId) == true) return ActionResult.failure("staff.inventory-locked")
@@ -229,26 +217,42 @@ class InventoryToolsService(
     }
 
     private fun openOfflineEnder(actor: CommandActor, staff: Player, target: OfflinePlayer, editable: Boolean): ActionResult {
-        val snapshot = offlineInventories.load(target.uniqueId)
-            ?: return ActionResult.failure("inventory.offline-data-unavailable")
-        val targetName = target.name ?: target.uniqueId.toString()
-        val inventory = Bukkit.createInventory(null, 27, messages.render(ActionResult.success("inventory.title",
-            mapOf("target" to targetName, "type" to "Ender Chest"))))
-        snapshot.enderChest.take(27).forEachIndexed { index, item -> inventory.setItem(index, item?.clone()) }
-        if (editable) locks[target.uniqueId] = staff.uniqueId
-        val session = Session(staff, target.uniqueId, targetName, inventory, editable, null, null,
-            kind = "ender-chest", editPermission = "adm.admin.enderedit", offlineSnapshot = snapshot)
-        if (editable) session.previous = contents(session)
-        sessions[staff.uniqueId] = session
-        staff.closeInventory()
-        staff.openInventory(inventory)
-        if (staff.openInventory.topInventory != inventory) {
-            close(session)
-            return ActionResult.failure("inventory.open-failed")
-        }
-        audit(session, "access", mapOf("mode" to if (editable) "edit" else "read-only", "provider" to "offline-cache"))
-        return done(actor, if (editable) "enderedit" else "endersee", "inventory.opened", mapOf("target" to targetName,
-            "mode" to if (editable) "editable" else "read-only"))
+        return openOffline(actor, staff, target, if (editable) "enderedit" else "endersee", editable)
+    }
+
+    private fun openOffline(actor: CommandActor, staff: Player, target: OfflinePlayer, command: String, editable: Boolean): ActionResult {
+        val node = if (command == "invsee") "adm.admin.invsee.edit" else "adm.admin.enderedit"
+        if (editable && !actor.hasPermission(node)) return ActionResult.failure("command.no-permission")
+        if (locks.containsKey(target.uniqueId)) return ActionResult.failure("inventory.locked")
+        val store = checkNotNull(plugin.server.servicesManager.load(Storage::class.java))
+        store.resolve(target.uniqueId.toString()).thenCombine(offlineInventories.load(target.uniqueId)) { profile, data -> profile to data }
+            .whenComplete { result, error -> scheduler.main(Runnable {
+                if (!active || !staff.isOnline || target.isOnline || !staff.hasPermission("adm.admin.$command")) return@Runnable
+                val profile = result?.first
+                if (error != null || result?.second == null || profile == null) {
+                    messages.send(actor, ActionResult.failure("inventory.offline-data-unavailable")); return@Runnable
+                }
+                if (!actor.isConsole && !actor.hasPermission("adm.bypass.hierarchy") && actor.playerId() != profile.id &&
+                    (profile.immune || hierarchy.rank(staff) <= profile.rank)) {
+                    messages.send(actor, ActionResult.failure("command.hierarchy", mapOf("target" to profile.name))); return@Runnable
+                }
+                if (locks.containsKey(target.uniqueId)) return@Runnable
+                close(sessions[staff.uniqueId])
+                staff.closeInventory()
+                val snapshot = offlineInventories.decode(result.second!!)
+                val ender = command != "invsee"
+                val inventory = Bukkit.createInventory(null, if (ender) 27 else 45,
+                    net.kyori.adventure.text.Component.text("Snapshot ${Instant.ofEpochMilli(snapshot.timestamp)}"))
+                (if (ender) snapshot.enderChest else snapshot.inventory).forEachIndexed { slot, item -> inventory.setItem(slot, item?.clone()) }
+                val session = Session(staff, target.uniqueId, profile.name, inventory, editable, null, null,
+                    kind = if (ender) "ender-chest" else "inventory", editPermission = node, offlineSnapshot = snapshot)
+                if (editable) { locks[target.uniqueId] = staff.uniqueId; session.previous = contents(session) }
+                sessions[staff.uniqueId] = session
+                staff.openInventory(inventory)
+                audit(session, "snapshot-access", mapOf("timestamp" to snapshot.timestamp.toString(), "mode" to if (editable) "pending-slot-swaps" else "read-only"))
+                if (editable) messages.send(actor, ActionResult.success("inventory.offline-edit-help"))
+            }) }
+        return ActionResult.success("storage.working")
     }
 
     private fun findTarget(input: String): OfflinePlayer? = Bukkit.getPlayerExact(input)
@@ -321,8 +325,25 @@ class InventoryToolsService(
 
     @EventHandler(priority = EventPriority.HIGHEST)
     fun onClick(event: InventoryClickEvent) {
+        if (event.whoClicked.uniqueId in restoringOffline) { event.isCancelled = true; return }
         val session = sessions[event.whoClicked.uniqueId] ?: return
         if (event.view.topInventory != session.inventory) return
+        if (session.offlineSnapshot != null) {
+            event.isCancelled = true
+            if (!session.editable || !canEdit(session, event.whoClicked)) return
+            val slot = event.rawSlot
+            val size = if (session.kind == "inventory") 41 else 27
+            if (slot !in 0 until size) return
+            val selected = session.selectedSlot
+            if (selected < 0) session.selectedSlot = slot else {
+                val first = session.inventory.getItem(selected)?.clone()
+                session.inventory.setItem(selected, session.inventory.getItem(slot)?.clone())
+                session.inventory.setItem(slot, first)
+                session.selectedSlot = -1
+                recordChanges(session)
+            }
+            return
+        }
         if (!session.editable) event.isCancelled = true
         else if (!canEdit(session, event.whoClicked)) {
             event.isCancelled = true
@@ -338,8 +359,10 @@ class InventoryToolsService(
 
     @EventHandler(priority = EventPriority.HIGHEST)
     fun onDrag(event: InventoryDragEvent) {
+        if (event.whoClicked.uniqueId in restoringOffline) { event.isCancelled = true; return }
         val session = sessions[event.whoClicked.uniqueId] ?: return
         if (event.view.topInventory != session.inventory) return
+        if (session.offlineSnapshot != null) { event.isCancelled = true; return }
         if (!session.editable) event.isCancelled = true
         else if (!canEdit(session, event.whoClicked)) {
             event.isCancelled = true
@@ -426,14 +449,15 @@ class InventoryToolsService(
         val snapshot = session.offlineSnapshot ?: return
         if (!session.editable) return
         if (session.kind == "ender-chest") {
-            snapshot.enderChest = session.inventory.contents.map { it?.clone() }.toMutableList()
+            session.inventory.contents.forEachIndexed { index, item -> snapshot.enderChest[index] = item?.clone() }
         } else {
             val updated = snapshot.inventory.toMutableList()
             while (updated.size < 41) updated.add(null)
             for (slot in 0 until 41) updated[slot] = session.inventory.getItem(slot)?.clone()
-            snapshot.inventory = updated
+            snapshot.inventory.clear()
+            snapshot.inventory.addAll(updated)
         }
-        offlineInventories.saveEdited(session.target, snapshot)
+        offlineInventories.saveEdited(session.target, snapshot, session.staff.name)
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -453,21 +477,47 @@ class InventoryToolsService(
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    fun captureOnQuit(event: PlayerQuitEvent) { offlineInventories.captureAsync(event.player, ioExecutor) }
+    fun captureOnQuit(event: PlayerQuitEvent) { offlineInventories.capture(event.player); restoringOffline.remove(event.player.uniqueId) }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onJoin(event: PlayerJoinEvent) {
-        offlineInventories.cancelCapture(event.player.uniqueId)
+        if (!com.tecnor.adm.integration.AuthGate.ready(event.player)) {
+            com.tecnor.adm.integration.AuthGate.afterLogin(event.player) { onJoin(event) }
+            return
+        }
         closeTarget(event.player.uniqueId)
-        plugin.server.scheduler.runTask(plugin, Runnable {
-            if (!event.player.isOnline) return@Runnable
-            try { offlineInventories.restorePending(event.player) }
-            catch (failure: Throwable) {
-                plugin.logger.log(java.util.logging.Level.SEVERE,
-                    "Could not restore offline inventory edits for ${event.player.uniqueId}", failure)
-            }
-        })
+        val player = event.player
+        val id = player.uniqueId
+        restoringOffline.add(id)
+        offlineInventories.pending(id).whenComplete { pending, error -> scheduler.main(Runnable {
+            if (!player.isOnline || !active) { restoringOffline.remove(id); return@Runnable }
+            if (error != null) { player.kick(net.kyori.adventure.text.Component.text("Inventory recovery unavailable; please reconnect.")); return@Runnable }
+            try {
+                if (pending != null) {
+                    val protection = plugin.server.servicesManager.load(StaffToolsService::class.java)
+                    if (protection?.isProtected(id) == true) { restoringOffline.remove(id); return@Runnable }
+                    val conflicts = offlineInventories.apply(player, pending)
+                    plugin.server.onlinePlayers.filter { it.hasPermission("adm.admin.invsee.edit") }.forEach {
+                        it.sendMessage(net.kyori.adventure.text.Component.text("ADM offline edits for ${player.name}: ${if (conflicts.isEmpty()) "applied" else "rejected; conflicting slots $conflicts"}"))
+                    }
+                    plugin.server.servicesManager.load(AuditSink::class.java)?.record(AuditEvent(Instant.now(), UUID(0, 0), pending.staff, id, player.name, "inventory", "OFFLINE_APPLY", mapOf("conflicts" to conflicts.joinToString(","))))
+                    offlineInventories.complete(id, pending)
+                }
+            } catch (failure: Exception) {
+                plugin.logger.warning("Offline inventory recovery failed for $id; pending edit retained")
+                player.kick(net.kyori.adventure.text.Component.text("Inventory recovery failed; contact staff."))
+            } finally { restoringOffline.remove(id) }
+        }) }
     }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun recoveryPickup(event: org.bukkit.event.entity.EntityPickupItemEvent) { if (event.entity.uniqueId in restoringOffline) event.isCancelled = true }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun recoveryDrop(event: PlayerDropItemEvent) { if (event.player.uniqueId in restoringOffline) event.isCancelled = true }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun recoveryInteract(event: org.bukkit.event.player.PlayerInteractEvent) { if (event.player.uniqueId in restoringOffline) event.isCancelled = true }
 
     @EventHandler(priority = EventPriority.LOWEST)
     fun onDeath(event: PlayerDeathEvent) {

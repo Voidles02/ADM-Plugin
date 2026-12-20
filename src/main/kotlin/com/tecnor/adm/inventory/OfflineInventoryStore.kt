@@ -1,172 +1,105 @@
 package com.tecnor.adm.inventory
 
-import org.bukkit.configuration.file.YamlConfiguration
+import com.tecnor.adm.api.Storage
+import com.tecnor.adm.storage.queryFirst
+import com.tecnor.adm.storage.update
+import com.tecnor.adm.storage.transaction
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
-import org.bukkit.plugin.java.JavaPlugin
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.util.Base64
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.util.UUID
-import java.util.concurrent.Executor
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
-class OfflineInventoryStore(private val plugin: JavaPlugin) {
-    data class Snapshot(
-        var inventory: MutableList<ItemStack?>,
-        var enderChest: MutableList<ItemStack?>,
-        var restoreOnJoin: Boolean
-    )
+class OfflineInventoryStore(private val storage: Storage) {
+    data class Snapshot(val inventory: MutableList<ItemStack?>, val enderChest: MutableList<ItemStack?>,
+                        val timestamp: Long, val originalInventory: ByteArray, val originalEnder: ByteArray)
+    data class Encoded(val inventory: ByteArray, val ender: ByteArray, val timestamp: Long)
+    data class Pending(val before: ByteArray, val after: ByteArray, val staff: String, val created: Long)
+    private val snapshots = storage.localTable("inventory_snapshots")
+    private val edits = storage.localTable("inventory_edits")
 
-    private val directory = File(plugin.dataFolder, "offline-inventories")
-    private val ioLock = Any()
-    private val captureSequence = AtomicLong()
-    private val pendingCaptures = ConcurrentHashMap<UUID, Long>()
+    fun capture(player: Player) {
+        val id = player.uniqueId.toString()
+        val inventory = encode(player.inventory.contents.toList())
+        val ender = encode(player.enderChest.contents.toList())
+        val now = System.currentTimeMillis()
+        storage.submit { db -> db.transaction {
+            if (db.update("UPDATE $snapshots SET inventory=?,ender_chest=?,created=? WHERE uuid=?", inventory, ender, now, id) == 0)
+                db.update("INSERT INTO $snapshots(uuid,inventory,ender_chest,created) VALUES(?,?,?,?)", id, inventory, ender, now)
+        } }
+    }
 
-    private data class EncodedSnapshot(
-        val inventory: List<String>,
-        val enderChest: List<String>,
-        val restoreOnJoin: Boolean
-    )
+    fun load(id: UUID) = storage.submit { db ->
+        db.queryFirst("SELECT inventory,ender_chest,created FROM $snapshots WHERE uuid=?", id.toString()) {
+            Encoded(it.getBytes(1), it.getBytes(2), it.getLong(3))
+        }
+    }
 
-    fun captureAsync(player: Player, executor: Executor) {
-        val playerId = player.uniqueId
-        if (hasPendingRestore(playerId)) return
-        val encoded = encodeSnapshot(Snapshot(
-            player.inventory.contents.map { it?.clone() }.toMutableList(),
-            player.enderChest.contents.map { it?.clone() }.toMutableList(),
-            false
-        ))
-        val sequence = captureSequence.incrementAndGet()
-        pendingCaptures[playerId] = sequence
-        try {
-            executor.execute {
-                try {
-                    synchronized(ioLock) {
-                        if (pendingCaptures[playerId] != sequence || hasPendingRestoreLocked(playerId)) return@synchronized
-                        write(playerId, encoded)
-                    }
-                } catch (failure: Exception) {
-                    plugin.logger.log(java.util.logging.Level.SEVERE,
-                        "Could not capture offline inventory for $playerId", failure)
-                } finally {
-                    pendingCaptures.remove(playerId, sequence)
-                }
+    fun decode(value: Encoded) = Snapshot(decodeItems(value.inventory), decodeItems(value.ender), value.timestamp, value.inventory, value.ender)
+
+    fun saveEdited(id: UUID, snapshot: Snapshot, staff: String) {
+        val before = pack(snapshot.originalInventory, snapshot.originalEnder)
+        val after = pack(encode(snapshot.inventory), encode(snapshot.enderChest))
+        if (before.contentEquals(after)) return
+        val now = System.currentTimeMillis()
+        storage.submit { db -> db.transaction {
+            if (db.update("UPDATE $edits SET before_data=?,after_data=?,staff=?,created=? WHERE uuid=?", before, after, staff, now, id.toString()) == 0)
+                db.update("INSERT INTO $edits(uuid,before_data,after_data,staff,created) VALUES(?,?,?,?,?)", id.toString(), before, after, staff, now)
+        } }
+    }
+
+    fun pending(id: UUID) = storage.submit { db -> db.queryFirst("SELECT before_data,after_data,staff,created FROM $edits WHERE uuid=?", id.toString()) {
+        Pending(it.getBytes(1), it.getBytes(2), it.getString(3), it.getLong(4))
+    } }
+
+    fun complete(id: UUID, edit: Pending) = storage.submit { it.update("DELETE FROM $edits WHERE uuid=? AND created=? AND before_data=? AND after_data=?", id.toString(), edit.created, edit.before, edit.after) }
+
+    fun apply(player: Player, pending: Pending): List<Int> {
+        val before = unpack(pending.before).flatMap(::decodeItems)
+        val after = unpack(pending.after).flatMap(::decodeItems)
+        require(before.size == 68 && after.size == 68) { "Unexpected inventory snapshot shape" }
+        val current = player.inventory.contents.toList() + player.enderChest.contents.toList()
+        require(current.size == 68) { "Unsupported inventory size" }
+        val changed = before.indices.filter { before[it] != after[it] }
+        // Reject the whole swap batch on conflict: partial application could duplicate a moved item.
+        val conflicts = changed.filter { current[it] != before[it] && current[it] != after[it] }
+        if (conflicts.isNotEmpty()) return conflicts
+        val allBefore = changed.all { current[it] == before[it] }
+        val allAfter = changed.all { current[it] == after[it] }
+        if (!allBefore && !allAfter) return changed
+        if (allBefore) {
+            changed.forEach { slot ->
+                if (slot < 41) player.inventory.setItem(slot, after[slot]?.clone())
+                else player.enderChest.setItem(slot - 41, after[slot]?.clone())
             }
-        } catch (_: RejectedExecutionException) {
-            pendingCaptures.remove(playerId, sequence)
-            try {
-                synchronized(ioLock) { write(playerId, encoded) }
-            } catch (failure: Exception) {
-                plugin.logger.log(java.util.logging.Level.SEVERE,
-                    "Could not capture offline inventory for $playerId", failure)
-            }
+            player.saveData()
         }
+        return emptyList()
     }
 
-    fun cancelCapture(playerId: UUID) {
-        pendingCaptures.remove(playerId)
+    private fun pack(first: ByteArray, second: ByteArray) = ByteArrayOutputStream().use { output ->
+        DataOutputStream(output).use { it.writeInt(first.size); it.write(first); it.writeInt(second.size); it.write(second) }
+        output.toByteArray()
     }
-
-    fun load(playerId: UUID): Snapshot? = synchronized(ioLock) {
-        loadLocked(playerId)
+    private fun unpack(bytes: ByteArray) = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+        List(2) { val length = input.readInt(); require(length in 0..8_388_608); ByteArray(length).also(input::readFully) }
     }
-
-    private fun loadLocked(playerId: UUID): Snapshot? {
-        val file = file(playerId)
-        if (!file.isFile) return null
-        return try {
-            val yaml = YamlConfiguration.loadConfiguration(file)
-            if (yaml.getInt("format") != 1 || !yaml.contains("inventory") || !yaml.contains("ender-chest")) return null
-            val inventory = decode(yaml.getStringList("inventory")) ?: return null
-            val enderChest = decode(yaml.getStringList("ender-chest")) ?: return null
-            Snapshot(inventory, enderChest, yaml.getBoolean("restore-on-join"))
-        } catch (failure: Exception) {
-            plugin.logger.warning("Could not load offline inventory for $playerId: ${failure.message}")
-            null
+    private fun encode(items: List<ItemStack?>) = ByteArrayOutputStream().use { output ->
+        DataOutputStream(output).use { data ->
+            data.writeInt(items.size)
+            items.forEach { item -> val bytes = item?.takeUnless { it.type.isAir }?.serializeAsBytes() ?: byteArrayOf(); data.writeInt(bytes.size); data.write(bytes) }
         }
+        output.toByteArray()
     }
-
-    fun saveEdited(playerId: UUID, snapshot: Snapshot) {
-        snapshot.restoreOnJoin = true
-        val encoded = encodeSnapshot(snapshot)
-        synchronized(ioLock) { write(playerId, encoded) }
-    }
-
-    fun restorePending(player: Player): Boolean = synchronized(ioLock) {
-        val snapshot = loadLocked(player.uniqueId) ?: return@synchronized false
-        if (!snapshot.restoreOnJoin) return@synchronized false
-        player.inventory.contents = fit(snapshot.inventory, player.inventory.contents.size)
-        player.enderChest.contents = fit(snapshot.enderChest, player.enderChest.contents.size)
-        snapshot.restoreOnJoin = false
-        write(player.uniqueId, encodeSnapshot(snapshot))
-        true
-    }
-
-    private fun encodeSnapshot(snapshot: Snapshot) = EncodedSnapshot(
-        encode(snapshot.inventory),
-        encode(snapshot.enderChest),
-        snapshot.restoreOnJoin
-    )
-
-    private fun write(playerId: UUID, snapshot: EncodedSnapshot) {
-        if (!directory.exists() && !directory.mkdirs()) error("Could not create ${directory.path}")
-        val destination = file(playerId)
-        val temporary = File(directory, "$playerId.yml.tmp")
-        val yaml = YamlConfiguration().apply {
-            set("format", 1)
-            set("inventory", snapshot.inventory)
-            set("ender-chest", snapshot.enderChest)
-            set("restore-on-join", snapshot.restoreOnJoin)
+    private fun decodeItems(bytes: ByteArray): MutableList<ItemStack?> = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+        val count = input.readInt()
+        require(count in 0..68)
+        MutableList(count) {
+            val length = input.readInt()
+            require(length in 0..1_048_576)
+            if (length == 0) null else ItemStack.deserializeBytes(ByteArray(length).also(input::readFully))
         }
-        yaml.save(temporary)
-        try {
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(temporary.toPath())
-        }
-    }
-
-    private fun encode(items: List<ItemStack?>): List<String> = items.map { item ->
-        item?.let { Base64.getEncoder().encodeToString(it.serializeAsBytes()) } ?: ""
-    }
-
-    private fun decode(items: List<String>): MutableList<ItemStack?>? {
-        val decoded = ArrayList<ItemStack?>(items.size)
-        for (item in items) {
-            if (item.isEmpty()) decoded.add(null)
-            else {
-                val stack = runCatching { ItemStack.deserializeBytes(Base64.getDecoder().decode(item)) }.getOrNull()
-                    ?: return null
-                decoded.add(stack)
-            }
-        }
-        return decoded
-    }
-
-    private fun fit(items: List<ItemStack?>, size: Int): Array<ItemStack?> = Array(size) { index ->
-        items.getOrNull(index)?.clone()
-    }
-
-    private fun file(playerId: UUID) = File(directory, "$playerId.yml")
-
-    private fun hasPendingRestore(playerId: UUID): Boolean = synchronized(ioLock) {
-        hasPendingRestoreLocked(playerId)
-    }
-
-    private fun hasPendingRestoreLocked(playerId: UUID): Boolean {
-        val file = file(playerId)
-        if (!file.isFile) return false
-        return runCatching { YamlConfiguration.loadConfiguration(file).getBoolean("restore-on-join") }
-            .getOrElse { failure ->
-                plugin.logger.warning("Could not check pending offline inventory edits for $playerId: ${failure.message}")
-                false
-            }
     }
 }

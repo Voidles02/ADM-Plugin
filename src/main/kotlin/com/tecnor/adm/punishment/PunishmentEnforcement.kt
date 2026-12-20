@@ -13,22 +13,21 @@ import org.bukkit.event.player.PlayerQuitEvent
 import java.util.concurrent.TimeUnit
 
 class PunishmentEnforcement(private val punishments: Punishments, private val settings: ConfigService,
-                            private val messages: MessageService) : Listener {
+                            private val messages: MessageService, private val screens: com.tecnor.adm.service.ScreenService) : Listener {
     @EventHandler(priority = EventPriority.HIGH)
     fun login(event: AsyncPlayerPreLoginEvent) {
         val id = event.uniqueId
         val ip = event.address.hostAddress
         try {
             val result = punishments.storage.submit { db ->
-                val ban = db.query("SELECT * FROM punishments WHERE (target=? AND kind='BAN' OR ip=? AND kind='IPBAN') AND revoked IS NULL AND (expires IS NULL OR expires>?) ORDER BY id DESC LIMIT 1",
-                    id.toString(), ip, System.currentTimeMillis()) { it.punishment() }.firstOrNull()
-                ban to punishments.active(db, id, "MUTE")
+                val ban = db.query("SELECT * FROM punishments WHERE (target=? AND kind='BAN' OR ip=? AND kind='IPBAN') AND revoked IS NULL AND (expires IS NULL OR expires>?) AND (scope='global' OR scope=?) ORDER BY id DESC LIMIT 1",
+                    id.toString(), ip, System.currentTimeMillis(), "server:${punishments.storage.serverId}") { it.punishment() }.firstOrNull()
+                ban to punishments.allMutes(db, id)
             }.get(8, TimeUnit.SECONDS)
             punishments.mutes.remove(id)
-            result.second?.let { punishments.mutes[id] = it }
+            punishments.cache(id, result.second)
             result.first?.let {
-                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, messages.render(ActionResult.success("punishment.disconnect",
-                    mapOf("action" to it.kind, "reason" to it.reason, "expires" to (it.expires?.let(java.time.Instant::ofEpochMilli)?.toString() ?: "permanent")))))
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, screens.render(it, event.name))
             }
             if (event.loginResult != AsyncPlayerPreLoginEvent.Result.ALLOWED) punishments.mutes.remove(id)
         } catch (_: Exception) {
@@ -40,7 +39,7 @@ class PunishmentEnforcement(private val punishments: Punishments, private val se
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun chat(event: AsyncChatEvent) {
-        val mute = punishments.mutes[event.player.uniqueId] ?: return
+        val mute = punishments.cachedMute(event.player.uniqueId) ?: return
         if (!mute.active()) {
             punishments.mutes.remove(event.player.uniqueId, mute)
             return
@@ -49,10 +48,26 @@ class PunishmentEnforcement(private val punishments: Punishments, private val se
         event.player.sendMessage(messages.render(ActionResult.failure("punishment.muted", mapOf("reason" to mute.reason))))
     }
 
-    @EventHandler fun quit(event: PlayerQuitEvent) { punishments.mutes.remove(event.player.uniqueId) }
+    @EventHandler fun quit(event: PlayerQuitEvent) {
+        punishments.mutes.remove(event.player.uniqueId)
+        punishments.muteSets.remove(event.player.uniqueId)
+        punishments.worlds.remove(event.player.uniqueId)
+    }
+
+    @EventHandler fun join(event: org.bukkit.event.player.PlayerJoinEvent) { world(event.player) }
+    @EventHandler fun changed(event: org.bukkit.event.player.PlayerChangedWorldEvent) { world(event.player) }
+
+    private fun world(player: org.bukkit.entity.Player) {
+        val id = player.uniqueId
+        val world = player.world.name
+        punishments.worlds[id] = world
+        punishments.cachedMute(id)?.let { punishments.mutes[id] = it } ?: punishments.mutes.remove(id)
+    }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun rejected(event: AsyncPlayerPreLoginEvent) {
-        if (event.loginResult != AsyncPlayerPreLoginEvent.Result.ALLOWED) punishments.mutes.remove(event.uniqueId)
+        if (event.loginResult != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            punishments.mutes.remove(event.uniqueId); punishments.muteSets.remove(event.uniqueId)
+        }
     }
 }

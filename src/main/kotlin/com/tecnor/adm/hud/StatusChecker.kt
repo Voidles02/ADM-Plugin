@@ -25,7 +25,7 @@ class StatusChecker(private val manager: HudManager) : AutoCloseable {
     private var liveTask: BukkitTask? = null
     private var lastStorageError = ""
     private val storageErrors = ArrayDeque<Pair<Long, String>>()
-    private val storageModules = setOf("punishments", "staff-tools", "reports", "audit")
+    private val storageModules = setOf("punishments", "staff-tools", "reports", "audit", "inventory", "imports", "banlist", "appeals", "placeholders")
     private val storedTargetModules = setOf("punishments", "reports")
 
     fun clearCache() { cached = emptyMap(); cachedAt = 0; nextPing = 0 }
@@ -74,7 +74,8 @@ class StatusChecker(private val manager: HudManager) : AutoCloseable {
             }
             val details = mutableListOf("Config enabled: $configured; state: $status", "Commands registered: $registered; listeners: ${if (needsListener) listeners else "not required"}",
                 "Storage: ${health.state}; last latency: ${health.latencyMs}ms", "Pending async: ${maxOf(pending[module] ?: 0, servicePending)}; database total: ${manager.storage.pendingTasks}",
-                "LuckPerms: ${if (lp) "hooked" else "absent / fallback tiers"}")
+                "LuckPerms: ${if (lp) "hooked" else "absent / fallback tiers"}",
+                "Backend: ${manager.storage.backend}; server: ${manager.storage.serverId}; sync lag: ${manager.storage.syncLagMs}ms")
             if (module == "inventory") details += providers.map { "Provider ${it.id}: offline=${it.supportsOffline}, read/edit leases, priority=${it.priority}" }
             details += errors.map { "Error ${Instant.ofEpochMilli(it.timestamp())}: ${it.message()}" }
             if (module in storageModules) details += storageErrors.takeLast(1).map { "Storage error ${Instant.ofEpochMilli(it.first)}: ${it.second}" }

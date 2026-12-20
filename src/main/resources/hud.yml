@@ -1,3 +1,4 @@
+config-version: 1
 titles:
   home: '<dark_aqua>ADM Control Panel</dark_aqua>'
   players: '<dark_aqua>Select Player</dark_aqua>'

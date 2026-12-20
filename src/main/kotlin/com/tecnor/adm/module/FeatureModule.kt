@@ -23,6 +23,7 @@ data class CommandSpec(val name: String, val aliases: List<String> = emptyList()
 interface FeatureService {
     val id: String
     val commands: List<CommandSpec>
+    val coreCommands: List<String> get() = emptyList()
     fun execute(actor: CommandActor, command: String, arguments: String): ActionResult
     fun suggestions(command: String, completed: List<String>): List<String>
     fun enable()
@@ -56,12 +57,16 @@ class FeatureModule(
             if (!registered && state == ModuleStatus.ENABLED) {
                 var allRegistered = true
                 for (spec in service.commands) {
+                    val disabled = ((plugin as? com.tecnor.adm.ADMPlugin)?.settings()?.startup()?.value("commands.disabled") as? List<*>)
+                        ?.filterIsInstance<String>()?.mapTo(HashSet()) { it.removePrefix("/").lowercase() }.orEmpty()
+                    val labels = (listOf(spec.name) + spec.aliases).filter { it.lowercase() !in disabled && "adm:${it.lowercase()}" !in disabled }
+                    if (labels.isEmpty()) continue
                     try {
-                        val root = Commands.literal(spec.name)
+                        val root = Commands.literal(labels.first())
                             .requires { it.sender is Player || it.sender is ConsoleCommandSender }
                             .executes { run(CommandActor.from(it.source.sender), spec.name, "") }
                             .then(Commands.argument("arguments", StringArgumentType.greedyString())
-                                .suggests { _, builder ->
+                                .suggests { context, builder ->
                                     val future = CompletableFuture<Suggestions>()
                                     val complete = Runnable {
                                         try {
@@ -74,7 +79,12 @@ class FeatureModule(
                                             if (state == ModuleStatus.ENABLED) {
                                                 service.suggestions(spec.name, completed)
                                                     .filter { it.startsWith(prefix, ignoreCase = true) }
-                                                    .distinct().forEach { output.suggest(it) }
+                                                    .filter { label ->
+                                                        val player = context.source.sender as? Player
+                                                        val target = plugin.server.getPlayerExact(label)
+                                                        player == null || target == null || player.canSee(target)
+                                                    }
+                                                    .distinct().take(50).forEach { output.suggest(it) }
                                             }
                                             future.complete(output.build())
                                         } catch (failure: Throwable) {
@@ -88,7 +98,7 @@ class FeatureModule(
                                 }
                                 .executes { run(CommandActor.from(it.source.sender), spec.name,
                                     StringArgumentType.getString(it, "arguments")) })
-                        event.registrar().register(root.build(), "ADM ${spec.name}", spec.aliases)
+                        event.registrar().register(root.build(), "ADM ${spec.name}", labels.drop(1))
                     } catch (failure: Throwable) {
                         allRegistered = false
                         plugin.logger.log(java.util.logging.Level.SEVERE,

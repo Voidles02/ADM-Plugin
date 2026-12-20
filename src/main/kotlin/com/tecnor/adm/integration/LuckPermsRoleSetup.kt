@@ -91,13 +91,16 @@ class LuckPermsRoleSetup(
     )
 
     fun setup() {
+        RoleSetupStatus.state = "synchronizing"
         ensureRole(moderator)
             .thenCompose { ensureRole(admin) }
             .thenCompose { ensureRole(owner) }
             .whenComplete { _, failure ->
                 if (failure == null) {
+                    RoleSetupStatus.state = "groups synchronized"
                     logger.info("LuckPerms default groups are ready: owner, admin, moderator. Assign players to groups with LuckPerms.")
                 } else {
+                    RoleSetupStatus.state = "group synchronization failed"
                     logger.log(Level.WARNING, "Could not create or update ADM's default LuckPerms groups.", failure)
                 }
             }

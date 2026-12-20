@@ -44,8 +44,6 @@ class CombatLogService(
 
     override fun enable() {
         active = true
-        countdownTask?.cancel()
-        countdownTask = plugin.server.scheduler.runTaskTimer(plugin, Runnable { updateCountdowns() }, 0L, 20L)
     }
 
     override fun execute(actor: CommandActor, command: String, arguments: String) =
@@ -67,6 +65,7 @@ class CombatLogService(
         val expiry = System.nanoTime() + durationSeconds * 1_000_000_000L
         taggedUntil[victim.uniqueId] = expiry
         taggedUntil[attacker.uniqueId] = expiry
+        if (countdownTask == null) countdownTask = plugin.server.scheduler.runTaskTimer(plugin, Runnable { updateCountdowns() }, 20L, 20L)
         sendCountdown(victim, durationSeconds.toLong())
         sendCountdown(attacker, durationSeconds.toLong())
     }
@@ -83,6 +82,7 @@ class CombatLogService(
         data.set(pendingDeathKey, PersistentDataType.BYTE, 1.toByte())
         player.health = 0.0
         if (player.isDead) data.remove(pendingDeathKey)
+        player.saveData()
         val result = ActionResult.success("combat-log.quit", mapOf("target" to player.name))
         val notice = messages.render(result)
         Bukkit.getOnlinePlayers().forEach {
@@ -126,6 +126,13 @@ class CombatLogService(
                 player.sendActionBar(notice)
             }
         }
+        if (taggedUntil.isEmpty()) { countdownTask?.cancel(); countdownTask = null }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun death(event: org.bukkit.event.entity.PlayerDeathEvent) {
+        taggedUntil.remove(event.entity.uniqueId)
+        event.entity.sendActionBar(Component.empty())
     }
 
     private fun sendCountdown(player: Player, seconds: Long) {
@@ -133,6 +140,7 @@ class CombatLogService(
     }
 
     private fun clearCountdowns() {
+        countdownTask?.cancel(); countdownTask = null
         taggedUntil.keys.forEach { Bukkit.getPlayer(it)?.sendActionBar(Component.empty()) }
         taggedUntil.clear()
     }

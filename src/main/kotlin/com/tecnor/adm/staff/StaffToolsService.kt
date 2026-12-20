@@ -48,6 +48,8 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
                         private val information: InformationService, private val playerTools: PlayerToolsService) : ServiceSupport(plugin, modules, permissions), Listener {
     override val id = "staff-tools"
     private val storage = ScopedStorage(storage, id)
+    private val frozenTable = storage.localTable("frozen")
+    private val snapshotsTable = storage.localTable("staff_snapshots")
     override val commands = listOf(CommandSpec("freeze"), CommandSpec("staffmode", listOf("sm")))
     private val frozen = ConcurrentHashMap.newKeySet<UUID>()
     private val recovery = ConcurrentHashMap<UUID, ByteArray>()
@@ -69,7 +71,9 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
     override fun enable() {
         stopping = false
         plugin.server.servicesManager.register(StaffToolsService::class.java, this, plugin, org.bukkit.plugin.ServicePriority.Normal)
-        storage.submit { db -> db.query("SELECT uuid FROM frozen") { UUID.fromString(it.getString(1)) } }
+        val onlineIds = Bukkit.getOnlinePlayers().map { it.uniqueId.toString() }
+        storage.submit { db -> if (onlineIds.isEmpty()) emptyList() else
+            db.query("SELECT uuid FROM $frozenTable WHERE uuid IN (${onlineIds.joinToString(",") { "?" }})", *onlineIds.toTypedArray()) { UUID.fromString(it.getString(1)) } }
             .thenAccept { ids -> scheduler.main(Runnable {
                 if (!stopping) {
                     frozen.addAll(ids)
@@ -77,9 +81,10 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
                 }
             }) }
         Bukkit.getOnlinePlayers().forEach { player ->
+            if (!com.tecnor.adm.integration.AuthGate.ready(player)) return@forEach
             val id = player.uniqueId
             pending.add(id)
-            storage.submit { db -> db.query("SELECT data FROM staff_snapshots WHERE uuid=?", id.toString()) { it.getBytes(1) }.firstOrNull() }
+            storage.submit { db -> db.query("SELECT data FROM $snapshotsTable WHERE uuid=?", id.toString()) { it.getBytes(1) }.firstOrNull() }
                 .whenComplete { bytes, error -> scheduler.main(Runnable {
                     if (stopping) return@Runnable
                     pending.remove(id)
@@ -130,7 +135,7 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         val bytes = snapshot.bytes()
         val id = player.uniqueId
         pending.add(id)
-        storage.submit { db -> db.update("INSERT INTO staff_snapshots(uuid,data,created) VALUES(?,?,?)", id.toString(), bytes, System.currentTimeMillis()) }
+        storage.submit { db -> db.update("INSERT INTO $snapshotsTable(uuid,data,created) VALUES(?,?,?)", id.toString(), bytes, System.currentTimeMillis()) }
             .whenComplete { _, error -> scheduler.main(Runnable {
                 if (stopping) return@Runnable
                 pending.remove(id)
@@ -178,7 +183,7 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
             if (!quitting) vanish.staffRestore(player, snapshot.vanishLevel)
             player.canPickupItems = snapshot.pickup
             player.saveData()
-            storage.submit { it.update("DELETE FROM staff_snapshots WHERE uuid=?", id.toString()) }.whenComplete { _, error ->
+            storage.submit { it.update("DELETE FROM $snapshotsTable WHERE uuid=?", id.toString()) }.whenComplete { _, error ->
                 scheduler.main(Runnable {
                     if (sessions[id] !== snapshot) return@Runnable
                     if (error == null) {
@@ -218,8 +223,10 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         if (enabled) frozen.add(id) else frozen.remove(id)
         updateTask()
         val staff = actor.playerId()?.toString() ?: "CONSOLE"
-        storage.submit { db -> if (enabled) db.update("MERGE INTO frozen(uuid,staff,created) KEY(uuid) VALUES(?,?,?)", id.toString(), staff, System.currentTimeMillis())
-            else db.update("DELETE FROM frozen WHERE uuid=?", id.toString()) }.whenComplete { _, error -> scheduler.main(Runnable {
+        storage.submit { db -> if (enabled) {
+            if (db.update("UPDATE $frozenTable SET staff=?,created=? WHERE uuid=?", staff, System.currentTimeMillis(), id.toString()) == 0)
+                db.update("INSERT INTO $frozenTable(uuid,staff,created) VALUES(?,?,?)", id.toString(), staff, System.currentTimeMillis())
+        } else db.update("DELETE FROM $frozenTable WHERE uuid=?", id.toString()) }.whenComplete { _, error -> scheduler.main(Runnable {
             freezePending.remove(id)
             if (error != null) {
                 if (enabled) frozen.remove(id) else frozen.add(id)
@@ -242,7 +249,7 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         player.sendActionBar(messages.render(ActionResult.success("staff.freeze-actionbar")))
     }
 
-    private fun isFrozen(player: Player) = player.uniqueId in frozen && !player.hasPermission("adm.bypass.freeze")
+    private fun isFrozen(player: Player) = player.uniqueId in frozen && !player.hasPermission("adm.bypass.freeze") && com.tecnor.adm.integration.AuthGate.ready(player)
     private fun restricted(player: Player) = player.uniqueId in pending || player.uniqueId in restoring
     private fun staff(player: Player) = sessions.containsKey(player.uniqueId) || restricted(player)
 
@@ -275,8 +282,8 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
         val id = event.uniqueId
         try {
             val data = storage.submit { db ->
-                db.query("SELECT uuid FROM frozen WHERE uuid=?", id.toString()) { it.getString(1) }.isNotEmpty() to
-                    db.query("SELECT data FROM staff_snapshots WHERE uuid=?", id.toString()) { it.getBytes(1) }.firstOrNull()
+                db.query("SELECT uuid FROM $frozenTable WHERE uuid=?", id.toString()) { it.getString(1) }.isNotEmpty() to
+                    db.query("SELECT data FROM $snapshotsTable WHERE uuid=?", id.toString()) { it.getBytes(1) }.firstOrNull()
 			}.get(4, TimeUnit.SECONDS)
             if (data.first) frozen.add(id) else frozen.remove(id)
             recovery.remove(id)
@@ -294,6 +301,10 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
 
     @EventHandler(priority = EventPriority.HIGHEST)
     fun join(event: PlayerJoinEvent) {
+        if (!com.tecnor.adm.integration.AuthGate.ready(event.player)) {
+            com.tecnor.adm.integration.AuthGate.afterLogin(event.player) { join(event) }
+            return
+        }
         recovery.remove(event.player.uniqueId)?.let { recover(event.player, it) }
         if (isFrozen(event.player)) announceFreeze(event.player)
         updateTask()
@@ -314,6 +325,7 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
             actionbar?.cancel()
             actionbar = null
         }
+        frozen.remove(player.uniqueId)
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -407,7 +419,8 @@ class StaffToolsService(plugin: JavaPlugin, modules: ModuleManager, permissions:
     }
     @EventHandler(priority = EventPriority.HIGHEST) fun damage(event: EntityDamageEvent) {
         val victim = event.entity as? Player
-        val attacker = (event as? org.bukkit.event.entity.EntityDamageByEntityEvent)?.damager as? Player
+        val damager = (event as? org.bukkit.event.entity.EntityDamageByEntityEvent)?.damager
+        val attacker = (damager as? Player) ?: ((damager as? org.bukkit.entity.Projectile)?.shooter as? Player)
         if (victim != null && (staff(victim) || isFrozen(victim)) || attacker != null && (staff(attacker) || isFrozen(attacker))) {
             event.isCancelled = true
         }

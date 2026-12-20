@@ -16,7 +16,7 @@ class AnticheatService(
     private val grimCompatibility: GrimCompatibility
 ) : ServiceSupport(plugin, modules, permissions) {
     override val id = "anticheat"
-    override val commands = listOf(CommandSpec("adm-connect"), CommandSpec("anticheat"))
+    override val commands = listOf(CommandSpec("adm-connect"))
 
     private val supportedPlugins = mapOf(
         "grimac" to listOf("GrimAC"),
@@ -35,14 +35,17 @@ class AnticheatService(
         check(actor, command, "adm.admin.anticheat.manage")?.let { return it }
         val args = words(arguments)
         return when (command) {
-            "adm-connect" -> connect(actor, args)
-            "anticheat" -> control(actor, args)
-            else -> usage("/adm:anticheat <status|on|off|refresh|exemptions>")
+            "adm-connect" -> {
+                plugin.logger.warning("/adm-connect is deprecated; use /adm anticheat connect <plugin>. Removal is planned for the next release.")
+                connect(actor, args)
+            }
+            "anticheat" -> if (args.firstOrNull().equals("connect", true)) connect(actor, args.drop(1)) else control(actor, args)
+            else -> usage("/adm anticheat <status|on|off|refresh|exemptions|connect <plugin>>")
         }
     }
 
     private fun connect(actor: CommandActor, args: List<String>): ActionResult {
-        if (args.size != 1) return usage("/adm-connect <GrimAC|Vulcan|Matrix|Spartan|NoCheatPlus|Themis|AntiCheatReloaded>")
+        if (args.size != 1) return usage("/adm anticheat connect <GrimAC|Vulcan|Matrix|Spartan|NoCheatPlus|Themis|AntiCheatReloaded>")
         val aliases = supportedPlugins[args[0].lowercase()] ?: return ActionResult.failure("anticheat.unsupported")
         val target = plugin.server.pluginManager.plugins.firstOrNull { candidate ->
             aliases.any { it.equals(candidate.name, true) }
@@ -53,7 +56,7 @@ class AnticheatService(
     }
 
     private fun control(actor: CommandActor, args: List<String>): ActionResult {
-        if (args.size != 1) return usage("/adm:anticheat <status|on|off|refresh|exemptions>")
+        if (args.size != 1) return usage("/adm anticheat <status|on|off|refresh|exemptions|connect <plugin>>")
         val action = args[0].lowercase()
         val selectedName = connectedPluginName
         val target = selectedName?.let(plugin.server.pluginManager::getPlugin)
@@ -76,7 +79,7 @@ class AnticheatService(
                     .toList()
                 ActionResult.success("anticheat.exemptions", mapOf("count" to exempt.size.toString(), "players" to exempt.joinToString(", ").ifEmpty { "none" }))
             }
-            else -> usage("/adm:anticheat <status|on|off|refresh|exemptions>")
+            else -> usage("/adm anticheat <status|on|off|refresh|exemptions|connect <plugin>>")
         }
     }
 
@@ -102,7 +105,8 @@ class AnticheatService(
 
     override fun suggestions(command: String, completed: List<String>) = when {
         command == "adm-connect" && completed.isEmpty() -> supportedPlugins.keys.toList()
-        command == "anticheat" && completed.isEmpty() -> listOf("status", "on", "off", "refresh", "exemptions")
+        command == "anticheat" && completed.isEmpty() -> listOf("status", "on", "off", "refresh", "exemptions", "connect")
+        command == "anticheat" && completed == listOf("connect") -> supportedPlugins.keys.toList()
         else -> emptyList()
     }
 
