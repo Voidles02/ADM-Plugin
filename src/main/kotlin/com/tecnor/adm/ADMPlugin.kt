@@ -172,6 +172,8 @@ class ADMPlugin : JavaPlugin() {
             CombatLogService(this, moduleManager, permissions, settings, messages)))
         moduleManager.register(FeatureModule(this, moduleManager, messages,
             WorldControlService(this, moduleManager, permissions, messages)))
+        moduleManager.register(FeatureModule(this, moduleManager, messages,
+            com.tecnor.adm.service.GriefLogService(this, moduleManager, permissions, storage, messages, audit)))
         enderChestProviders = EnderChestProviderRegistry()
         val inventories = InventoryToolsService(this, moduleManager, permissions, messages, enderChestProviders, executor, hierarchy)
         moduleManager.register(FeatureModule(this, moduleManager, messages, inventories))
@@ -221,7 +223,7 @@ class ADMPlugin : JavaPlugin() {
         logStartupSummary()
         storage.ready.thenAccept { available -> scheduler.main(Runnable {
             if (!available) {
-                for (module in listOf("punishments", "staff-tools", "reports", "audit")) {
+                for (module in listOf("punishments", "staff-tools", "reports", "audit", "grief-log")) {
                     if (moduleManager.isEnabled(module)) moduleManager.fail(module, IllegalStateException("Embedded database connection unavailable: ${storage.health.lastError}"))
                 }
             }

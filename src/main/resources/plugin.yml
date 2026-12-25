@@ -1,5 +1,5 @@
 name: ADM
-version: 1.0.0-rc1
+version: 1.1.0-rc1
 main: com.tecnor.adm.loader.UnsupportedServerPlugin
 api-version: '1.21'
 authors: [voidles02]

@@ -1,6 +1,6 @@
 # ADM — Advanced Admin Management
 
-**1.0.0-rc1 · voidles02 · implemented, untested**
+**1.1.0-rc1 · voidles02 · implemented, untested**
 
 ADM combines staff tools, moderation, inventory inspection, reports, combat-logout penalties, scoped punishments and an inventory-based control panel. This is a release candidate, not a verified production release. No compilation, JUnit execution, live-server integration tests or performance benchmarks were run for this update. Back up your data and use a staging server first. See [CHANGELOG.md](CHANGELOG.md) for phase-by-phase changes and deliberate limitations.
 
@@ -35,6 +35,7 @@ Every new feature has its own `modules.<id>` toggle. Defaults are on except `web
 | `punishments`, `banlist`, `imports` | Shared/scoped moderation, escalation, paginated lists/history, dry-run-first imports |
 | `inventory`, `vanish`, `staff-tools` | Online editing, timestamped offline DB snapshots, pending slot swaps, level-based vanish, persistent freeze, durable staff kits |
 | `reports`, `appeals`, `audit` | Atomic claims, report and appeal HUDs, normal-service revocations, database audit and bounded JSONL fallback |
+| `grief-log` | Server-local block, explosion and chest/barrel history, inspection, filtered searches and guarded rollbacks |
 | `screens` | Styled disconnect text, literal placeholders, preview and confirmed self-test |
 | `anticheat`, `combat-log` | Optional anticheat controls/exemptions, default 35-second combat tag with logout death and live countdown |
 | `placeholders`, `webhooks`, `updates` | Cached PlaceholderAPI data, bounded Discord notifications, optional one-shot release notice |
@@ -48,7 +49,7 @@ All rows are **implemented, untested** unless explicitly marked otherwise. None 
 | Integration | Status / actual behavior |
 | --- | --- |
 | Paper 1.21.4–1.21.x | Implemented, untested; Java 21, no NMS |
-| H2 / MySQL / MariaDB | Implemented, untested; schema through version 8, plain JDBC, one bounded worker |
+| H2 / MySQL / MariaDB | Implemented, untested; schema through version 9, plain JDBC, one bounded worker |
 | LuckPerms | Implemented, untested; cached primary-group weight, prefix/suffix, startup group reconciliation |
 | Vault | Implemented, untested; fallback prefix/suffix/group rank only when LP is unavailable; `vault.ranks` supplies group weights, otherwise ADM tier markers |
 | WorldGuard + WorldEdit | Implemented, untested; entry/exit-via-teleport checks and bypass handling; Bukkit teleport cancellation remains authoritative |
@@ -116,6 +117,9 @@ Staff nodes default to op, public nodes default true. Existing permission names 
 | `/appeals [page]`, `/appeals claim <id>`, `accept <id>`, `deny <id> <reason>` | `adm.mod.appeals`; claim before accepting/denying; acceptance also needs normal revocation rights and hierarchy; HUD supports the same service |
 | `/report <player> <reason>`, `/reports [page]` | Public `adm.report`; staff `adm.mod.reports`, `.reports.claim`, `.reports.close`; report teleport needs `adm.mod.tp` |
 | `/adm log [staff] [target] [action] [page]`, `/adm cleanup` | `adm.admin.log`, `.cleanup`; use `*` to omit filters |
+| `/admgrief inspect` | `adm.admin.grief.inspect`; toggle block inspection, then left- or right-click a block |
+| `/admgrief search <player\|*> <time> <radius> [page]` | `adm.admin.grief.search`; search recent events around your current position |
+| `/admgrief rollback <player> <time> <radius> [confirm]` | `adm.admin.grief.rollback`; player-only, confirmation required; see safety limits below |
 | `/adm-hud`, `/admhud` | `adm.hud.use` + `adm.hud.category.<id>`; service command permissions still required |
 
 `/adm:anticheat` is no longer a command design: colons belong to Bukkit's `plugin:command` namespace. Most standalone commands still receive a normal `adm:<root>` fallback from Paper, e.g. `/adm:freeze`. Do not put colons into custom command names.
@@ -195,13 +199,35 @@ server-id: survival
 
 Use TLS according to your DB deployment and a restricted database user with the DDL/DML rights needed for migration. Never expose the database publicly without appropriate network controls. Back up H2 stopped, or use your database's supported MySQL backup procedures. Switching `storage.type` does **not** copy an H2 database into MySQL; migration here means schema migration, not backend data transfer.
 
-Use the same MySQL schema on each participating server and a **different stable server-id per server** (1–36 letters/digits/underscore/hyphen). The bounded single-worker queue remains 128 jobs; plain JDBC avoids an unnecessary connection pool. New migrations are idempotent and MySQL migration startup uses an advisory lock; schema version is 8.
+Use the same MySQL schema on each participating server and a **different stable server-id per server** (1–36 letters/digits/underscore/hyphen). The bounded single-worker queue remains 128 jobs; plain JDBC avoids an unnecessary connection pool. New migrations are idempotent and MySQL migration startup uses an advisory lock; schema version is 9.
 
-Bans/IP bans/mutes/warnings/history are shared. Freeze, staff snapshots and offline inventory snapshot/edit tables use a server-specific suffix: restoring an inventory/location or freeze from another server could corrupt independent worlds/player stores, so those are deliberately local. Do not change server-id after staff snapshots exist without planning their recovery. Reports/audit/appeals/preferences reside in the shared schema.
+Bans/IP bans/mutes/warnings/history are shared. Freeze, staff snapshots and offline inventory snapshot/edit tables use a server-specific suffix: restoring an inventory/location or freeze from another server could corrupt independent worlds/player stores, so those are deliberately local. Grief history uses a shared table partitioned by server ID and world UUID; it is not applied across servers. Do not change server-id after staff snapshots or grief history exist without planning their recovery. Reports/audit/appeals/preferences reside in the shared schema.
 
 `adm_sync` records invalidate cached enforcement. Every 5 seconds by default, a coalesced poll checks its sequence and refreshes online mutes/kicks matching bans after changes. Expiry is timestamp-based; stale mutes do not outlive their expiration. Old sync rows are pruned. `/adm storage-info` and HUD Status show backend, server-id and time since the last successful poll (lag `-1` means not yet synchronized; H2 reports 0).
 
 Optional `storage.proxy-messaging: true` registers `adm:sync` and uses the proxy's BungeeCord `Forward` support for invalidation. Enable the corresponding BungeeCord messaging support in Velocity if used. No custom proxy plugin is required for the default polling path. Messages only request an authoritative DB refresh: a message can never directly kick a player or change a punishment. Inbound refresh requests are rate-limited. Players must be connected for plugin-message transport; polling remains the fallback. Network forwarding/instant delivery is unverified.
+
+## Block and container history — implemented, untested
+
+Enable `modules.grief-log` (default true) and restart. Events recorded after enablement are stored in the configured ADM database; this does not import CoreProtect/Ledger records or reconstruct earlier history. Server ID and world UUID isolate each server/world. There is currently no automatic history pruning; monitor database growth and back up both the database and worlds.
+
+```text
+/admgrief inspect
+/admgrief search Steve 2h 30
+/admgrief search * 1d 50 2
+/admgrief rollback Steve 2h 30
+/admgrief rollback Steve 2h 30 confirm
+```
+
+All commands require an in-game player. Inspection toggles on/off and cancels the inspected left/right block click; it displays up to 20 recent records at that block, including the canonical location of a double chest. Search uses an exact player name or UUID (`*` for everyone), a single duration from `1s` to `30d` (`s`, `m`, `h`, `d`), a 3D radius of 1–100 blocks around the command sender and an optional page (10 records, up to page 1000). Names match the name recorded at the time; use a UUID to include name changes. Times display in UTC. Unattributed explosions use `[environment]` as the actor; TNT is attributed to its player source only when Bukkit supplies one.
+
+Recorded events include uncancelled player block breaks/placements, block right-clicks, chest/trapped-chest/barrel opens and player-driven inventory changes, plus entity/block explosions. Container changes capture complete before/after item stacks and show a summary of up to 12 changed slots. Changes on the same container in one tick are grouped; multiple players or hopper activity in the same tick are marked ambiguous and cannot be rolled back. Other containers, signs, tile-entity data, multi-block structures, fluids, pistons, fire, mob changes, commands, plugins, and unobserved automation are **not comprehensively captured or restored**. Container destruction is inspection-only. Double chests are logged under one canonical half. Event priorities and other plugins can affect capture; no claim of full CoreProtect/Ledger coverage is made.
+
+Rollback requires a named actor (or `[environment]`), time and radius. Run the same command with `confirm` within 30 seconds from the same block. More than 200 matching changes is rejected rather than partially applied; narrow the filters. Records are processed newest-first and skipped if a later recorded change at that position was not successfully reversed, a chunk is unloaded, the live block/container no longer matches the recorded after-state, a container has viewers, or the area changed during selection. Simple non-tile block states and matching chest/barrel snapshots can be restored; complex/tile blocks and ambiguous changes are inspection-only. Changes are applied without block physics, and the command does not load chunks or automatically save the world.
+
+**Rollback can duplicate dropped or stolen items**: restoring blocks or chest contents cannot remove items already in player inventories, on the ground, or moved by another plugin. Secure the area and reconcile those items manually. Restore from a backup when complete item conservation, tile data or unrecorded events matter. Test first on a staging copy, especially with automation and other protection/logging plugins. Claims are persisted before replay to avoid automatically repeating a possibly applied change after a crash; a crash or an exception during replay can leave a record marked as claimed even if the world change did not complete. Review such entries, server logs and backups manually. Rollback attempts are also written to ADM's staff audit.
+
+History is buffered on the main thread and written in batches via the bounded database worker, with a 16 MiB outstanding-data limit. Container snapshots exceeding 128 KiB each are inspection-only. Full buffers, rejected jobs and database failures can lose records; severe errors are logged and rollback is disabled for that session if writes are lost. A restart does not repair gaps. Forced shutdown can lose buffered or in-flight events, so do not treat this as a substitute for backups. Restrict database access: container snapshots contain full item metadata.
 
 ## Offline inventory limits and safety
 
@@ -218,7 +244,7 @@ This is snapshot access, **not** direct access to offline vanilla player data. F
 
 ## Troubleshooting / FAQ
 
-- **Version shows `${version}`:** metadata now has literal `1.0.0-rc1`; manifest and application version also match. Replace the running JAR and restart. The banner has version/server/module/online/backend/queue/server-id/sync/JVM-memory info; memory is whole-JVM, not ADM-only.
+- **Version shows `${version}`:** metadata now has literal `1.1.0-rc1`; manifest and application version also match. Replace the running JAR and restart. The banner has version/server/module/online/backend/queue/server-id/sync/JVM-memory info; memory is whole-JVM, not ADM-only.
 - **A command is missing:** check `/adm doctor`, module toggles, `commands.disabled`, staff tier visibility and startup registration errors. Another plugin can own an unqualified label; use its intended owner or an available namespaced/ADM fallback. Permission denial is not a registration failure.
 - **Freeze appears ineffective:** test a non-exempt lower-rank account. Equal/higher rank, immunity and explicitly granted `adm.bypass.freeze` are deliberate denials. Freeze persists in local storage; AuthMe users are enforced after login. Look rotation is allowed, positional movement is not.
 - **JDBC missing/storage failed:** check the clear driver/library-loader message, Maven Central access, file permissions or DB reachability. `/adm doctor` and `/adm storage-info` expose no password. Restart after fixing a failed startup backend/module; no unverified automatic reconnection guarantee is made.
@@ -337,8 +363,8 @@ dependencies:
 JUnit sources were added for duration parsing/overflow, escalation thresholds, hierarchy tiers, scopes, vanilla import parsing and literal screen rendering/remaining time. They are **implemented, untested**. The following is a release validation plan, not a report of executed tests:
 
 1. Compile the project and run the configured JUnit suite in a test-capable environment. Validate Java/Kotlin/loader dependencies and API signatures before deployment.
-2. Start minimum Paper 1.21.4 and the latest supported 1.21.x, with and without optional plugins; check clean Spigot/Folia/old-version refusal and no leaked workers. Confirm literal 1.0.0-rc1 in descriptor/banner/manifest/`/adm version`.
-3. Migrate old H2/schema-4 and fresh H2/MySQL/MariaDB databases twice; verify schema 8, indexes, generated keys, local recovery isolation, startup JDBC self-check and no credential logging. Try two simultaneous MySQL server starts and interrupted DDL.
+2. Start minimum Paper 1.21.4 and the latest supported 1.21.x, with and without optional plugins; check clean Spigot/Folia/old-version refusal and no leaked workers. Confirm literal 1.1.0-rc1 in descriptor/banner/manifest/`/adm version`.
+3. Migrate old H2/schema-4 and fresh H2/MySQL/MariaDB databases twice; verify schema 9, indexes, generated keys, local recovery isolation, startup JDBC self-check and no credential logging. Try two simultaneous MySQL server starts and interrupted DDL.
 4. Start/reload older customized YAML files; check backups/missing-key reports and preserved values. Invalid YAML/regex/MiniMessage/timezone/date format retains the old snapshot. Check English/Italian fallback and custom message priority.
 5. Verify LP roles/weights/inheritance and no user assignment; compare strict hierarchy, immunity, console/self/bypass and live LP recalculation. Test Vault fallback and custom group weights. Check all permission defaults and wildcard grants with non-op accounts.
 6. Check every root/alias, `/adm anticheat` routing and deprecated alias, permission-filtered/clickable help, console-only `/ADM-Console` with live joins/quits. Verify normal-player hidden roots, Essentials conflicts, every disabled primary/alias, weather interception disabling, module-off guards and completion visibility/caps.
@@ -359,3 +385,4 @@ JUnit sources were added for duration parsing/overflow, escalation thresholds, h
 21. Audit DB/file fallback, JSONL rotation/retention/full queues, no rendered screen payload, SQL pagination with 500+ rows, cleanup preserving punishment/open-report history, failure rate-limiting and sanitized support dumps. Run doctor with healthy/degraded/missing integrations and invalid/failed config states.
 22. HUD categories/target selection/permissions, confirmations, cancellation/timeout/loading, offline UUID selection, banlist/appeals/Settings screens, preference persistence, status cache/live task and non-destructive status checks. No late results reopen closed views.
 23. Measure tick time, DB queue latency and heap under realistic player/edit/chat/sync loads. Quit/rejoin/reload/disable repeatedly and check all caches/tasks. Confirm the shared five-second shutdown budget and durable recovery under forced failure. **No performance figures are claimed until measured.**
+24. Test grief history in a staging copy: block break/place/explosion, single/double chest and barrel transfers, same-tick players/hoppers, canceled events, UUID/name/time/radius/page filtering and server/world isolation. Roll back matching, conflicting, unloaded, tile-entity and already-claimed changes; test permissions, confirmation expiry, 200-record cap, database rejection, shutdown/crash and manual item reconciliation.

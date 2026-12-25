@@ -1,5 +1,5 @@
 name: ADM
-version: '1.0.0-rc1'
+version: '1.1.0-rc1'
 main: com.tecnor.adm.ADMPlugin
 loader: com.tecnor.adm.loader.AdmLibraryLoader
 description: Advanced Admin Management - scoped moderation, inventory snapshots, staff tools and diagnostics
@@ -105,6 +105,9 @@ permissions:
       adm.admin.info: true
       adm.admin.undo: true
       adm.admin.update: true
+      adm.admin.grief.inspect: true
+      adm.admin.grief.search: true
+      adm.admin.grief.rollback: true
   adm.mod.*:
     description: Moderator commands and notifications; does not grant hierarchy tiers or anticheat exemptions
     default: op
@@ -241,6 +244,9 @@ permissions:
   adm.admin.info: {description: View a player summary, default: op}
   adm.admin.undo: {description: Undo the latest active punishment with revocation rights, default: op}
   adm.admin.update: {description: Receive optional release notices, default: op}
+  adm.admin.grief.inspect: {description: Inspect block and container history, default: op}
+  adm.admin.grief.search: {description: Search recorded block and container changes, default: op}
+  adm.admin.grief.rollback: {description: Roll back recorded block and container changes, default: op}
   adm.bypass.hierarchy: {description: Bypass rank and immunity checks, default: op}
   adm.bypass.mutechat: {description: Bypass global chat mute, default: op}
   adm.bypass.slowmode: {description: Bypass chat interval, default: op}

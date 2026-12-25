@@ -1,5 +1,8 @@
 config-version: 1
 prefix: '<dark_gray>[<aqua>ADM</aqua>]</dark_gray> '
+grief:
+  output: '<prefix><gray><details></gray>'
+  error: '<prefix><red><details></red>'
 support:
   output: '<prefix><gray><details></gray>'
   done: '<prefix><green>Done.</green>'

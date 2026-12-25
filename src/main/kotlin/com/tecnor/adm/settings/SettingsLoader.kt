@@ -14,7 +14,7 @@ import java.nio.file.Path
  */
 object SettingsLoader {
     private val moduleIds = listOf("core", "player-tools", "teleport", "tpa", "information", "chat", "combat-log", "anticheat", "inventory", "vanish", "world-control",
-        "punishments", "staff-chat", "staff-tools", "reports", "audit", "imports", "banlist", "webhooks", "placeholders", "chat-filter", "private-messages", "appeals", "screens", "support", "updates")
+        "punishments", "staff-chat", "staff-tools", "reports", "audit", "imports", "banlist", "webhooks", "placeholders", "chat-filter", "private-messages", "appeals", "screens", "support", "updates", "grief-log")
     private val featureCommandNames = setOf(
         "adm-connect", "anticheat", "announcement", "announce", "annoucement", "broadcast", "clearchat", "mutechat", "slowmode", "sudo",
         "near", "ping", "list", "whois", "seen", "endersee", "enderedit", "invsee", "gamemode", "gm", "gmc", "gms",
@@ -22,7 +22,7 @@ object SettingsLoader {
         "spy", "tp", "tphere", "tpall", "tppos", "back", "top", "tpa", "tpaccept", "tpdeny", "day", "dat", "noon", "night",
         "admtpa", "admtpaccept", "admtpdeny", "vanish", "v", "freeze", "staffmode", "sm", "mute", "tempmute", "unmute",
         "warn", "warnings", "clearwarnings", "kick", "ban", "tempban", "ipban", "unban", "history", "alts", "adm-hud", "admhud",
-        "adm-console"
+        "adm-console", "admgrief"
     )
 
     @JvmStatic

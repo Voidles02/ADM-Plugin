@@ -103,7 +103,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
         val storedVersion = db.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) }
         if (storedVersion == null) db.update("INSERT INTO adm_schema(version) VALUES(0)")
         var version = storedVersion ?: 0
-        require(version <= 8) { "Database schema $version is newer than this ADM version" }
+        require(version <= 9) { "Database schema $version is newer than this ADM version" }
         if (version < 1) db.transaction {
             db.update("CREATE TABLE IF NOT EXISTS players(uuid VARCHAR(36) PRIMARY KEY, name VARCHAR(16) NOT NULL, ip VARCHAR(45) NOT NULL, first_login BIGINT NOT NULL, last_login BIGINT NOT NULL, player_rank INTEGER NOT NULL DEFAULT 0, immune BOOLEAN NOT NULL DEFAULT FALSE)")
             db.update("CREATE TABLE IF NOT EXISTS names(name VARCHAR_IGNORECASE(16) NOT NULL, uuid VARCHAR(36) NOT NULL REFERENCES players(uuid), first_seen BIGINT NOT NULL, last_seen BIGINT NOT NULL, PRIMARY KEY(name,uuid))")
@@ -141,7 +141,7 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
     private fun migrateMysql(db: Connection) {
         db.update("CREATE TABLE IF NOT EXISTS adm_schema(version INTEGER NOT NULL)")
         val version = db.queryFirst("SELECT version FROM adm_schema") { it.getInt(1) }
-        require((version ?: 0) <= 8) { "Database schema is newer than this ADM version" }
+        require((version ?: 0) <= 9) { "Database schema is newer than this ADM version" }
         if (version == null) db.update("INSERT INTO adm_schema(version) VALUES(4)")
         val identity = "BIGINT AUTO_INCREMENT PRIMARY KEY"
         db.update("CREATE TABLE IF NOT EXISTS players(uuid VARCHAR(36) PRIMARY KEY,name VARCHAR(64) NOT NULL,ip VARCHAR(45) NOT NULL,first_login BIGINT NOT NULL,last_login BIGINT NOT NULL,player_rank INTEGER NOT NULL DEFAULT 0,immune BOOLEAN NOT NULL DEFAULT FALSE,INDEX players_ip(ip))")
@@ -182,6 +182,11 @@ class EmbeddedStorage(private val plugin: JavaPlugin) : Storage {
         db.update("UPDATE appeals SET status='ACCEPTED' WHERE status='PROCESSING' AND punishment IN (SELECT id FROM punishments WHERE revoked IS NOT NULL)")
         db.update("UPDATE appeals SET status='CLAIMED' WHERE status='PROCESSING' AND processing_since<?", System.currentTimeMillis() - 300_000)
         db.update("UPDATE adm_schema SET version=8 WHERE version<8")
+        db.update("CREATE TABLE IF NOT EXISTS grief_history(id $identity,server_id VARCHAR(36) NOT NULL,world_id VARCHAR(36) NOT NULL,world_name VARCHAR(128) NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,z INTEGER NOT NULL,actor_id VARCHAR(36) NOT NULL,actor_name VARCHAR(64) NOT NULL,kind VARCHAR(20) NOT NULL,created BIGINT NOT NULL,before_state TEXT,after_state TEXT,before_items $blob,after_items $blob,detail VARCHAR(1000) NOT NULL,restorable BOOLEAN NOT NULL,rolled_back BOOLEAN NOT NULL DEFAULT FALSE)")
+        ensureIndex(db, "grief_history", "grief_area", "server_id,world_id,x,y,z,id")
+        ensureIndex(db, "grief_history", "grief_time", "server_id,world_id,created,id")
+        ensureIndex(db, "grief_history", "grief_actor", "server_id,actor_id,created,id")
+        db.update("UPDATE adm_schema SET version=9 WHERE version<9")
     }
 
     private fun hasColumn(db: Connection, table: String, column: String) = db.metaData.getColumns(db.catalog, null,

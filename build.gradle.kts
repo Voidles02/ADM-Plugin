@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.tecnor.adm"
-version = "1.0.0-rc1"
+version = "1.1.0-rc1"
 
 repositories {
     mavenCentral()
